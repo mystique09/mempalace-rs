@@ -3617,7 +3617,7 @@ fn query_embedding_views(query: &str) -> Vec<QueryView> {
         0.65,
     );
 
-    if !concepts.is_empty() {
+    if concepts.len() >= 2 {
         let mut concept_terms = concepts.clone();
         concept_terms.extend(
             concepts
@@ -3961,7 +3961,7 @@ fn fts_query_views(query: &str) -> Vec<QueryView> {
     }
 
     let concepts = semantic_concept_tokens(&tokens);
-    if !concepts.is_empty() {
+    if concepts.len() >= 2 {
         let mut terms = concepts
             .iter()
             .map(|token| format!("{token}*"))
@@ -4069,28 +4069,30 @@ impl RerankContext {
     fn new(query: &SearchQuery) -> Self {
         let query_tokens = identifier_tokens(&query.query);
         let mut code_tokens = query_tokens.clone();
-        let concepts = if code_tokens.len() >= 2 {
-            semantic_concept_tokens(&code_tokens)
-        } else {
-            Vec::new()
+        let concepts = semantic_concept_tokens(&code_tokens);
+        if concepts.len() >= 2 {
+            for concept in &concepts {
+                if !code_tokens.contains(concept) {
+                    code_tokens.push(concept.clone());
+                }
+            }
+        }
+        let mut variants = Vec::new();
+        let mut variant_is_compound = Vec::new();
+        let mut push_variants = |items: Vec<(String, bool)>| {
+            for (variant, is_compound) in items {
+                if let Some(pos) = variants.iter().position(|existing| existing == &variant) {
+                    variant_is_compound[pos] |= is_compound;
+                } else {
+                    variants.push(variant);
+                    variant_is_compound.push(is_compound);
+                }
+            }
         };
-        for concept in &concepts {
-            if !code_tokens.contains(concept) {
-                code_tokens.push(concept.clone());
-            }
+        push_variants(identifier_variants_with_compound(&query_tokens));
+        if concepts.len() >= 2 {
+            push_variants(identifier_variants_with_compound(&concepts));
         }
-        let mut variants = identifier_variants(&query_tokens);
-        for variant in identifier_variants(&concepts) {
-            if !variants.contains(&variant) {
-                variants.push(variant);
-            }
-        }
-        let variant_is_compound = variants
-            .iter()
-            .map(|variant| {
-                variant.len() >= 6 && !variant.chars().any(|ch| matches!(ch, ' ' | '_' | '-'))
-            })
-            .collect();
         let core_tokens = general_query_tokens(&query_tokens);
         let core_bigrams = core_tokens
             .windows(2)
@@ -4157,28 +4159,42 @@ fn normalize_relevance_scores(hits: &mut [SearchHit]) {
 fn boosted_code_score(hit: &SearchHit, context: &RerankContext) -> f32 {
     let mut score = hit.relevance;
     let content = hit.drawer.content.to_ascii_lowercase();
-    let source_file = hit
+    let source_file_raw = hit
         .drawer
         .metadata
         .source_file
         .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+        .unwrap_or_default();
+    let source_file = source_file_raw.to_ascii_lowercase();
+    let file_name_raw = source_file_raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(source_file_raw);
     let file_name = source_file
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(source_file.as_str());
 
+    let content_tokens = identifier_tokens(&hit.drawer.content)
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let path_tokens = identifier_tokens(source_file_raw)
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let file_name_tokens = identifier_tokens(file_name_raw)
+        .into_iter()
+        .collect::<HashSet<_>>();
+
     if context
         .variants
         .iter()
-        .any(|variant| file_name.contains(variant))
+        .any(|variant| variant_matches(variant, file_name, &file_name_tokens))
     {
         score += 0.9;
     } else if context
         .variants
         .iter()
-        .any(|variant| source_file.contains(variant))
+        .any(|variant| variant_matches(variant, &source_file, &path_tokens))
     {
         score += 0.6;
     }
@@ -4186,7 +4202,7 @@ fn boosted_code_score(hit: &SearchHit, context: &RerankContext) -> f32 {
     if context
         .variants
         .iter()
-        .any(|variant| content.contains(variant))
+        .any(|variant| variant_matches(variant, &content, &content_tokens))
     {
         score += 0.45;
     }
@@ -4198,13 +4214,6 @@ fn boosted_code_score(hit: &SearchHit, context: &RerankContext) -> f32 {
     {
         score += 0.2;
     }
-
-    let content_tokens = identifier_tokens(&hit.drawer.content)
-        .into_iter()
-        .collect::<HashSet<_>>();
-    let path_tokens = identifier_tokens(&source_file)
-        .into_iter()
-        .collect::<HashSet<_>>();
     let content_matches = context
         .code_tokens
         .iter()
@@ -4264,15 +4273,17 @@ fn boosted_general_score(hit: &SearchHit, context: &RerankContext) -> f32 {
         score += 0.08;
     }
 
-    if hit.drawer.metadata.content_kind == ContentKind::Documentation {
+    if matches!(
+        hit.drawer.metadata.content_kind,
+        ContentKind::Documentation | ContentKind::Prose
+    ) {
         let source = hit
             .drawer
             .metadata
             .source_file
             .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let source_tokens = identifier_tokens(&source)
+            .unwrap_or_default();
+        let source_tokens = identifier_tokens(source)
             .into_iter()
             .collect::<HashSet<_>>();
         let source_overlap = context
@@ -4470,30 +4481,55 @@ fn identifier_tokens(text: &str) -> Vec<String> {
         .collect::<Vec<_>>()
 }
 
-fn identifier_variants(tokens: &[String]) -> Vec<String> {
+fn variant_matches(variant: &str, text: &str, tokens: &HashSet<String>) -> bool {
+    if variant.len() < 4 && !variant.chars().any(|ch| matches!(ch, ' ' | '_' | '-')) {
+        tokens.contains(variant)
+    } else {
+        text.contains(variant)
+    }
+}
+
+fn identifier_variants_with_compound(tokens: &[String]) -> Vec<(String, bool)> {
     if tokens.is_empty() {
         return Vec::new();
     }
 
-    let mut variants = Vec::new();
+    let mut variants: Vec<(String, bool)> = Vec::new();
     let max_width = tokens.len().min(3);
     let min_width = if tokens.len() == 1 { 1 } else { 2 };
     for width in min_width..=max_width {
         for window in tokens.windows(width) {
-            for variant in [
-                window.join(" "),
-                window.join("_"),
-                window.join("-"),
-                window.join(""),
+            for (variant, is_joined) in [
+                (window.join(" "), false),
+                (window.join("_"), false),
+                (window.join("-"), false),
+                (window.join(""), width >= 2),
             ] {
-                if !variant.is_empty() && !variants.contains(&variant) {
-                    variants.push(variant);
+                if variant.is_empty() {
+                    continue;
+                }
+                let is_compound = is_joined && variant.len() >= 6;
+                if let Some((_, existing_compound)) = variants
+                    .iter_mut()
+                    .find(|(existing, _)| existing == &variant)
+                {
+                    *existing_compound |= is_compound;
+                } else {
+                    variants.push((variant, is_compound));
                 }
             }
         }
     }
 
     variants
+}
+
+#[cfg(test)]
+fn identifier_variants(tokens: &[String]) -> Vec<String> {
+    identifier_variants_with_compound(tokens)
+        .into_iter()
+        .map(|(variant, _)| variant)
+        .collect()
 }
 
 fn is_stopword(token: &str) -> bool {
@@ -4619,10 +4655,11 @@ mod tests {
     use super::{
         AgentSessionCheckpoint, AgentSessionCommit, AgentSessionStore,
         CURRENT_EMBEDDING_REPRESENTATION, ContentKind, Drawer, DrawerMetadata,
-        EMBEDDING_REPRESENTATION_KEY, MemoryStore, SearchHit, SearchQuery, SqliteMemoryStore,
-        embedding_input, fts_ranked_candidates, identifier_tokens, identifier_variants,
-        rerank_search_hits, stored_embedding_model, stored_embedding_representation,
-        temporal_target_date,
+        EMBEDDING_REPRESENTATION_KEY, MemoryStore, QueryViewTarget, RerankContext, SearchHit,
+        SearchQuery, SqliteMemoryStore, embedding_input, fts_query_views, fts_ranked_candidates,
+        identifier_tokens, identifier_variants, identifier_variants_with_compound,
+        query_embedding_views, rerank_search_hits, stored_embedding_model,
+        stored_embedding_representation, temporal_target_date,
     };
 
     fn drawer(id: &str, content: &str, wing: &str, room: &str) -> Drawer {
@@ -5850,6 +5887,325 @@ mod tests {
 
         rerank_search_hits(&mut hits, &query);
         assert_eq!(hits[0].drawer.id, "code");
+    }
+
+    #[test]
+    fn reranker_does_not_promote_unrelated_single_concept_code_over_prose() {
+        let query = SearchQuery::new("ubicloud workflow CI release build targets");
+        let mut hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "unrelated_code".to_owned(),
+                    content:
+                        "export async function createWedding(data) { return db.create(data); }"
+                            .to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "weddings".to_owned(),
+                        source_file: Some("src/api/wedding.create.ts".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.72,
+                relevance: 0.72,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "release_prose".to_owned(),
+                    content:
+                        "Ubicloud workflow configures CI release build targets for all platforms."
+                            .to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Prose,
+                        wing: "mempalace-rs".to_owned(),
+                        room: "docs".to_owned(),
+                        source_file: Some(".github/workflows/github-release.yml".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.70,
+                relevance: 0.70,
+            },
+        ];
+
+        rerank_search_hits(&mut hits, &query);
+        assert_eq!(hits[0].drawer.id, "release_prose");
+
+        // Prose drawers also receive source_file overlap (e.g. .yml workflows).
+        let mut prose_hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "generic_path".to_owned(),
+                    content: "notes".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Prose,
+                        wing: "mempalace-rs".to_owned(),
+                        room: "docs".to_owned(),
+                        source_file: Some("notes/misc.yml".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.80,
+                relevance: 0.80,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "matching_path".to_owned(),
+                    content: "notes".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Prose,
+                        wing: "mempalace-rs".to_owned(),
+                        room: "docs".to_owned(),
+                        source_file: Some(".github/workflows/github-release.yml".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.78,
+                relevance: 0.78,
+            },
+        ];
+
+        rerank_search_hits(
+            &mut prose_hits,
+            &SearchQuery::new("github release workflow"),
+        );
+        assert_eq!(prose_hits[0].drawer.id, "matching_path");
+    }
+
+    #[test]
+    fn single_concept_query_does_not_emit_bare_concept_views_or_compound_variants() {
+        let query_text = "ubicloud workflow CI release build targets";
+        let emb_views = query_embedding_views(query_text);
+        assert!(
+            emb_views
+                .iter()
+                .all(|v| !(v.target == QueryViewTarget::Code && v.text == "create")),
+            "unexpected bare concept embedding view: {emb_views:?}"
+        );
+
+        let fts_views = fts_query_views(query_text);
+        assert!(
+            fts_views
+                .iter()
+                .all(|v| !(v.target == QueryViewTarget::Code && v.text == "create*")),
+            "unexpected bare concept FTS view: {fts_views:?}"
+        );
+
+        let context = RerankContext::new(&SearchQuery::new(query_text));
+        assert!(
+            !context.code_tokens.iter().any(|t| t == "create"),
+            "unexpected bare concept in code_tokens: {:?}",
+            context.code_tokens
+        );
+        assert!(
+            !context.variants.iter().any(|v| v == "create"),
+            "unexpected bare concept variant: {:?}",
+            context.variants
+        );
+        assert!(
+            context
+                .variants
+                .iter()
+                .zip(&context.variant_is_compound)
+                .all(|(variant, &is_compound)| {
+                    if variant.contains([' ', '_', '-']) {
+                        !is_compound
+                    } else {
+                        is_compound
+                            == (variant.len() >= 6
+                                && !identifier_tokens(query_text).contains(variant))
+                    }
+                }),
+            "unexpected compound flags: {:?}",
+            context
+                .variants
+                .iter()
+                .zip(&context.variant_is_compound)
+                .collect::<Vec<_>>()
+        );
+
+        let single_player = identifier_variants_with_compound(&["player".to_owned()]);
+        assert_eq!(single_player, vec![("player".to_owned(), false)]);
+
+        let single_create_ctx = RerankContext::new(&SearchQuery::new("create"));
+        assert_eq!(single_create_ctx.variants, vec!["create".to_owned()]);
+        assert_eq!(single_create_ctx.variant_is_compound, vec![false]);
+
+        let single_player_fts = fts_query_views("player");
+        assert!(
+            single_player_fts
+                .iter()
+                .all(|v| v.target != QueryViewTarget::Code)
+        );
+        let single_player_emb = query_embedding_views("player");
+        assert!(
+            single_player_emb
+                .iter()
+                .all(|v| v.target != QueryViewTarget::Code)
+        );
+
+        // Two-concept queries still emit the compound concept view and compound flag.
+        let two_concepts =
+            identifier_variants_with_compound(&["first".to_owned(), "join".to_owned()]);
+        assert!(two_concepts.contains(&("firstjoin".to_owned(), true)));
+        assert!(two_concepts.contains(&("first_join".to_owned(), false)));
+        let two_concept_emb = query_embedding_views("first player login");
+        assert!(
+            two_concept_emb
+                .iter()
+                .any(|v| v.target == QueryViewTarget::Code && v.text.contains("playerjoin"))
+        );
+        let two_concept_fts = fts_query_views("first player login");
+        assert!(
+            two_concept_fts
+                .iter()
+                .any(|v| v.target == QueryViewTarget::Code && v.text.contains("playerjoin*"))
+        );
+    }
+
+    #[test]
+    fn short_single_token_query_does_not_substring_match_unrelated_code_identifiers() {
+        let query = SearchQuery::new("ci");
+        let mut hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "decision".to_owned(),
+                    content: "fn decide() { let special = true; }".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/decision.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.80,
+                relevance: 0.80,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "ci_file".to_owned(),
+                    content: "fn check_pipeline() { let ok = true; }".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/ci.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.75,
+                relevance: 0.75,
+            },
+        ];
+
+        rerank_search_hits(&mut hits, &query);
+        assert_eq!(hits[0].drawer.id, "ci_file");
+
+        // Also verify short token substring in content does not trigger the +0.45 boost.
+        let mut content_hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "special_only".to_owned(),
+                    content: "let special_flag = 1;".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/flags.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.80,
+                relevance: 0.80,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "ci_token".to_owned(),
+                    content: "let ci_enabled = 1;".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/pipeline.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.75,
+                relevance: 0.75,
+            },
+        ];
+
+        rerank_search_hits(&mut content_hits, &query);
+        assert_eq!(content_hits[0].drawer.id, "ci_token");
+
+        // CamelCase filenames preserve word boundaries when matching short tokens.
+        let mut camel_hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "decision_camel".to_owned(),
+                    content: "fn decide() {}".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/DecisionMaker.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.80,
+                relevance: 0.80,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "ci_camel".to_owned(),
+                    content: "fn run() {}".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/CiWorkflow.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.75,
+                relevance: 0.75,
+            },
+        ];
+
+        rerank_search_hits(&mut camel_hits, &query);
+        assert_eq!(camel_hits[0].drawer.id, "ci_camel");
     }
 
     #[tokio::test]
