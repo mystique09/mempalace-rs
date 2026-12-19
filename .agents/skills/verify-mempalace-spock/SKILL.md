@@ -1,6 +1,6 @@
 ---
 name: verify-mempalace-spock
-description: Formally verify MemPalace's embedding lifecycle (Issue #9), agent-session sync leases and checkpoints, MCP blocking-pool concurrency and shutdown, and temporal knowledge graph invariants using Spock 0.18.0 and spock_trace conformance tests. Use when changing crates/store/src/lib.rs, crates/core/src/agent_sessions.rs, crates/core/src/knowledge_graph.rs, crates/mcp/src/lib.rs, or any file under spec/.
+description: "Formally verify MemPalace's embedding lifecycle (Issue #9), agent-session sync leases and checkpoints, MCP blocking-pool concurrency and shutdown, and temporal knowledge graph invariants using Spock 0.18.0 and spock_trace conformance tests. Use when changing crates/store/src/lib.rs, crates/core/src/agent_sessions.rs, crates/core/src/knowledge_graph.rs, crates/mcp/src/lib.rs, or any file under spec/."
 ---
 
 # Verify MemPalace with Spock
