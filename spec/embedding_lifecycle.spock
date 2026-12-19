@@ -1,0 +1,404 @@
+// Formal verification of embedding metadata, mixed-dimension resilience (Issue #9),
+// surgical/full remine atomicity, and `VectorIndexCache` coherence in
+// `crates/store/src/lib.rs`.
+//
+// JSON trace contract (for `spock_trace` integration tests in Wave 2):
+//   Actions & args:
+//     - "open"                  args: [proc, dim]            // dim: "Dim256" | "Dim512"
+//     - "load_legacy_mismatch"  args: [dim]                  // injects mismatched legacy row under dim
+//     - "add_drawer"            args: [proc]                 // writes drawer matching proc's open model
+//     - "search"                args: [proc]                 // searches via cache (rebuilding on version mismatch)
+//     - "begin_remine_all"      args: [proc, target]         // acquires migration lock for full remine
+//     - "commit_remine_all"     args: [proc]                 // commits full remine atomically
+//     - "remine_mismatched"     args: [proc]                 // repairs only rows whose dim != store_meta
+//   State fields:
+//     - store_meta:     "None" | "Model256" | "Model512"
+//     - dim256_rows:    0..=2
+//     - dim512_rows:    0..=2
+//     - data_version:   0..=2
+//     - write_epoch:    0..=2
+//     - cache:          null | { dim, data_version, write_epoch, dim256_rows, dim512_rows }
+//     - procs:          [[proc, phase], ...]
+//     - legacy_injected: bool
+//     - remine_repaired: bool
+//     - searched_clean:  bool
+//     - last_step:      StepKind
+
+type Proc;
+
+type Dim =
+    | Dim256
+    | Dim512
+
+type StoreMetadata =
+    | None
+    | Model256
+    | Model512
+
+type Version = 0..=2;
+
+type RowCount = 0..=2;
+
+type ProcPhase =
+    | Closed
+    | Open { dim: Dim }
+    | Remining { target: Dim }
+    | Panicked
+
+struct CacheSnapshot {
+    dim: Dim,
+    data_version: Version,
+    write_epoch: Version,
+    dim256_rows: RowCount,
+    dim512_rows: RowCount,
+}
+
+type StepKind =
+    | Init
+    | Open
+    | LoadLegacyMismatch
+    | AddDrawer
+    | Search
+    | BeginRemineAll
+    | CommitRemineAll
+    | RemineMismatched
+
+const MAX_VERSION: Int = 2;
+const MAX_ROWS: Int = 2;
+// Bug-injection toggles (false in fixed models; true only in negative bug models).
+const BUG_PANIC_ON_DIM_MISMATCH: Bool;
+const BUG_STALE_CACHE_AFTER_LOCAL_WRITE: Bool;
+const BUG_CONCURRENT_REMINE_STOMP: Bool;
+
+fn dim_to_meta(d: Dim) -> StoreMetadata {
+    match d {
+        Dim::Dim256 => StoreMetadata::Model256,
+        Dim::Dim512 => StoreMetadata::Model512,
+    }
+}
+
+fn proc_is_remining(phase: ProcPhase) -> Bool {
+    match phase {
+        ProcPhase::Remining { target: _ } => true,
+        _ => false,
+    }
+}
+
+fn total_rows(r256: Int, r512: Int) -> Int {
+    r256 + r512
+}
+
+fn rows_match_meta(meta: StoreMetadata, r256: Int, r512: Int) -> Bool {
+    match meta {
+        StoreMetadata::None => r256 == 0 && r512 == 0,
+        StoreMetadata::Model256 => r512 == 0,
+        StoreMetadata::Model512 => r256 == 0,
+    }
+}
+
+struct State {
+    store_meta: StoreMetadata,
+    dim256_rows: RowCount,
+    dim512_rows: RowCount,
+    data_version: Version,
+    write_epoch: Version,
+    cache: Option<CacheSnapshot>,
+    procs: Map<Proc, ProcPhase>,
+    legacy_injected: Bool,
+    remine_repaired: Bool,
+    searched_clean: Bool,
+    last_step: StepKind,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            store_meta: StoreMetadata::None,
+            dim256_rows: 0,
+            dim512_rows: 0,
+            data_version: 0,
+            write_epoch: 0,
+            cache: None,
+            procs: {p -> ProcPhase::Closed for p: Proc},
+            legacy_injected: false,
+            remine_repaired: false,
+            searched_clean: false,
+            last_step: StepKind::Init,
+        }
+    }
+
+    action open(self, p: Proc, dim: Dim) -> State {
+        require self.procs[p] == ProcPhase::Closed;
+        require self.store_meta == StoreMetadata::None || self.store_meta == dim_to_meta(dim);
+        Self {
+            ..self,
+            procs: self.procs.update(p, ProcPhase::Open { dim: dim }),
+            last_step: StepKind::Open,
+        }
+    }
+
+    // Models opening an existing legacy store that already holds a mismatched-dimension row
+    // under matching `store_metadata` (Issue #9). Allowed once so search/remine paths can run.
+    action load_legacy_mismatch(self, dim: Dim) -> State {
+        require !self.legacy_injected;
+        require self.store_meta == StoreMetadata::None;
+        require self.dim256_rows == 0 && self.dim512_rows == 0;
+        require !exists p: Proc {
+            self.procs[p] != ProcPhase::Closed
+        };
+        Self {
+            ..self,
+            store_meta: dim_to_meta(dim),
+            dim256_rows: 1,
+            dim512_rows: 1,
+            legacy_injected: true,
+            last_step: StepKind::LoadLegacyMismatch,
+        }
+    }
+
+    action add_drawer(self, p: Proc) -> State {
+        require let ProcPhase::Open { dim } = self.procs[p];
+        require !exists other: Proc {
+            proc_is_remining(self.procs[other])
+        };
+        require self.store_meta == StoreMetadata::None || self.store_meta == dim_to_meta(dim);
+        require total_rows(self.dim256_rows, self.dim512_rows) < MAX_ROWS;
+        require self.write_epoch < MAX_VERSION;
+        let next_meta = dim_to_meta(dim);
+        let next_256 = if dim == Dim::Dim256 { self.dim256_rows + 1 } else { self.dim256_rows };
+        let next_512 = if dim == Dim::Dim512 { self.dim512_rows + 1 } else { self.dim512_rows };
+        // Local write bumps `write_epoch`; omitting the bump causes stale cache reads.
+        let next_epoch = if BUG_STALE_CACHE_AFTER_LOCAL_WRITE {
+            self.write_epoch
+        } else {
+            self.write_epoch + 1
+        };
+        Self {
+            ..self,
+            store_meta: next_meta,
+            dim256_rows: next_256,
+            dim512_rows: next_512,
+            write_epoch: next_epoch,
+            last_step: StepKind::AddDrawer,
+        }
+    }
+
+    action search(self, p: Proc) -> State {
+        require let ProcPhase::Open { dim } = self.procs[p];
+        require self.store_meta == dim_to_meta(dim);
+        let mismatched = if dim == Dim::Dim512 { self.dim256_rows } else { self.dim512_rows };
+        // Issue #9 bug: panicking when encountering a row whose byte length differs from model dim.
+        if BUG_PANIC_ON_DIM_MISMATCH && mismatched > 0 {
+            Self {
+                ..self,
+                procs: self.procs.update(p, ProcPhase::Panicked),
+                last_step: StepKind::Search,
+            }
+        } else {
+            let next_cache = match self.cache {
+                Some(c) => if c.dim == dim
+                && c.data_version == self.data_version
+                && c.write_epoch == self.write_epoch {
+                    self.cache
+                } else {
+                    Some(CacheSnapshot {
+                        dim: dim,
+                        data_version: self.data_version,
+                        write_epoch: self.write_epoch,
+                        dim256_rows: self.dim256_rows,
+                        dim512_rows: self.dim512_rows,
+                    },)
+                },
+                None => Some(CacheSnapshot {
+                    dim: dim,
+                    data_version: self.data_version,
+                    write_epoch: self.write_epoch,
+                    dim256_rows: self.dim256_rows,
+                    dim512_rows: self.dim512_rows,
+                },),
+            };
+            Self {
+                ..self,
+                cache: next_cache,
+                searched_clean: self.searched_clean || mismatched == 0,
+                last_step: StepKind::Search,
+            }
+        }
+    }
+
+    action begin_remine_all(self, p: Proc, target: Dim) -> State {
+        require let ProcPhase::Open { dim: _ } = self.procs[p];
+        require total_rows(self.dim256_rows, self.dim512_rows) > 0;
+        require BUG_CONCURRENT_REMINE_STOMP
+        || !exists other: Proc {
+            proc_is_remining(self.procs[other])
+        };
+        Self {
+            ..self,
+            procs: self.procs.update(p, ProcPhase::Remining { target: target }),
+            last_step: StepKind::BeginRemineAll,
+        }
+    }
+
+    action commit_remine_all(self, p: Proc) -> State {
+        require let ProcPhase::Remining { target } = self.procs[p];
+        require self.data_version < MAX_VERSION;
+        let total = total_rows(self.dim256_rows, self.dim512_rows);
+        let next_256 = if target == Dim::Dim256 { total } else { 0 };
+        let next_512 = if target == Dim::Dim512 { total } else { 0 };
+        Self {
+            ..self,
+            store_meta: dim_to_meta(target),
+            dim256_rows: next_256,
+            dim512_rows: next_512,
+            data_version: self.data_version + 1,
+            cache: None,
+            procs: self.procs.update(p, ProcPhase::Open { dim: target }),
+            remine_repaired: self.remine_repaired || self.legacy_injected,
+            last_step: StepKind::CommitRemineAll,
+        }
+    }
+
+    action remine_mismatched(self, p: Proc) -> State {
+        require let ProcPhase::Open { dim } = self.procs[p];
+        require self.store_meta == dim_to_meta(dim);
+        require !exists other: Proc {
+            proc_is_remining(self.procs[other])
+        };
+        require self.data_version < MAX_VERSION;
+        let mismatched = if dim == Dim::Dim512 { self.dim256_rows } else { self.dim512_rows };
+        require mismatched > 0;
+        let total = total_rows(self.dim256_rows, self.dim512_rows);
+        let next_256 = if dim == Dim::Dim256 { total } else { 0 };
+        let next_512 = if dim == Dim::Dim512 { total } else { 0 };
+        Self {
+            ..self,
+            dim256_rows: next_256,
+            dim512_rows: next_512,
+            data_version: self.data_version + 1,
+            cache: None,
+            remine_repaired: true,
+            last_step: StepKind::RemineMismatched,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any d: Dim { self.load_legacy_mismatch(d), },
+            any p: Proc {
+                any d: Dim { self.open(p, d), self.begin_remine_all(p, d), },
+                self.add_drawer(p),
+                self.search(p),
+                self.commit_remine_all(p),
+                self.remine_mismatched(p),
+            },
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // Searching a store with mismatched-dimension rows MUST NOT panic (Issue #9).
+    fn no_panic_on_search(self) -> Bool {
+        all p: Proc {
+            self.procs[p] != ProcPhase::Panicked
+        }
+    }
+
+    // At most one process runs a full remine at a time.
+    fn at_most_one_reminer(self) -> Bool {
+        all p1: Proc,
+        p2: Proc {
+            (proc_is_remining(self.procs[p1]) && proc_is_remining(self.procs[p2])) ==> p1 == p2
+        }
+    }
+
+    // Warm `VectorIndexCache` MUST NOT hold a stale snapshot whose rows disagree with SQLite.
+    fn cache_coherent(self) -> Bool {
+        match self.cache {
+            Some(c) => (c.data_version == self.data_version && c.write_epoch == self.write_epoch)
+            ==> (c.dim256_rows == self.dim256_rows && c.dim512_rows == self.dim512_rows),
+            None => true,
+        }
+    }
+
+    // Writes under matching `store_metadata` MUST only insert rows of that model's dimension.
+    fn no_mixed_dim_writes(self, next: State) -> Bool {
+        if next.last_step == StepKind::AddDrawer {
+            match self.store_meta {
+                StoreMetadata::Model256 => next.dim512_rows == self.dim512_rows
+                && next.store_meta == StoreMetadata::Model256,
+                StoreMetadata::Model512 => next.dim256_rows == self.dim256_rows
+                && next.store_meta == StoreMetadata::Model512,
+                StoreMetadata::None => next.dim256_rows == 0 || next.dim512_rows == 0,
+            }
+        } else {
+            true
+        }
+    }
+
+    // Committing a full remine leaves all rows matching `store_metadata` atomically.
+    fn remine_atomic(self, next: State) -> Bool {
+        if next.last_step == StepKind::CommitRemineAll {
+            rows_match_meta(next.store_meta, next.dim256_rows, next.dim512_rows)
+        } else {
+            true
+        }
+    }
+
+    // Reachability witness: a legacy mismatched store can be opened, surgically repaired,
+    // and searched cleanly with a fresh coherent cache.
+    fn can_repair_and_search() -> Temporal {
+        possibly(
+            fn(s: State) {
+                s.legacy_injected && s.remine_repaired && s.searched_clean && s.cache != None
+            }
+        )
+    }
+}
+
+model embedding_lifecycle {
+    type Proc = {p1, p2};
+    const BUG_PANIC_ON_DIM_MISMATCH = false;
+    const BUG_STALE_CACHE_AFTER_LOCAL_WRITE = false;
+    const BUG_CONCURRENT_REMINE_STOMP = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_panic_on_search,
+        State::at_most_one_reminer,
+        State::cache_coherent,
+    ];
+    step_properties = [
+        State::no_mixed_dim_writes,
+        State::remine_atomic,
+    ];
+    symmetry = [Proc];
+    deadlock = false;
+}
+
+model embedding_lifecycle_reachability {
+    ..embedding_lifecycle;
+    symmetry = [];
+    properties = [State::can_repair_and_search];
+}
+
+// Negative bug model 1 (Issue #9): panicking when search reads a mismatched-dimension blob.
+model bug_panic_on_dim_mismatch {
+    ..embedding_lifecycle;
+    const BUG_PANIC_ON_DIM_MISMATCH = true;
+    expect = invariant(State::no_panic_on_search);
+}
+
+// Negative bug model 2: local write omits `write_epoch` increment, so cache serves stale rows.
+model bug_stale_cache_after_local_write {
+    ..embedding_lifecycle;
+    const BUG_STALE_CACHE_AFTER_LOCAL_WRITE = true;
+    expect = invariant(State::cache_coherent);
+}
+
+// Negative bug model 3: two concurrent remines interleave and stomp migration state.
+model bug_concurrent_remine_stomp {
+    ..embedding_lifecycle;
+    const BUG_CONCURRENT_REMINE_STOMP = true;
+    expect = invariant(State::at_most_one_reminer);
+}

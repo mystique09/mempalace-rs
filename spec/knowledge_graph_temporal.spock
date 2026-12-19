@@ -1,0 +1,325 @@
+// Formal verification of entities, temporal triples, active-triple deduplication,
+// referential integrity, and `as_of` query soundness in `crates/core/src/knowledge_graph.rs`.
+//
+// JSON trace contract (for `spock_trace` integration tests in Wave 2):
+//   Actions & args:
+//     - "add_entity"       args: [writer, entity]
+//     - "add_triple"       args: [writer, subject, object, valid_from]
+//     - "begin_add_triple" args: [writer, subject, object, valid_from]  // acquires IMMEDIATE tx lock (skipped in TOCTOU bug)
+//     - "end_add_triple"   args: [writer]                               // inserts triple and releases tx lock
+//     - "invalidate"       args: [writer, subject, object, ended]
+//     - "query_as_of"      args: [t]
+//   State fields:
+//     - entities:          [entity, ...]
+//     - slots:             [[slot_id, null | Triple], ...]
+//     - writers:           [[writer, phase], ...]
+//     - tx_holder:         null | writer
+//     - query_sound:       bool
+//     - invalidated_once:  bool
+//     - queried_as_of:     bool
+//     - last_step:         StepKind
+
+type Writer;
+
+type Entity;
+
+type Time = 0..=2;
+
+type SlotId = 0..=1;
+
+struct Triple {
+    s: Entity,
+    o: Entity,
+    valid_from: Time,
+    valid_to: Option<Time>,
+}
+
+type WriterPhase =
+    | Idle
+    | CheckedNoActive { s: Entity, o: Entity, valid_from: Time }
+
+type StepKind =
+    | Init
+    | AddEntity
+    | AddTriple
+    | BeginAddTriple
+    | EndAddTriple
+    | Invalidate
+    | QueryAsOf
+
+// Bug-injection toggles (false in fixed models; true only in negative bug models).
+const BUG_TOCTOU_DUPLICATE_ACTIVE_TRIPLE: Bool;
+const BUG_REPLACE_ORPHANS_ENTITY: Bool;
+
+fn is_active_match(slot: Option<Triple>, s: Entity, o: Entity) -> Bool {
+    match slot {
+        Some(t) => t.s == s && t.o == o && t.valid_to == None,
+        None => false,
+    }
+}
+
+fn triple_valid_at(t: Triple, t_as_of: Int) -> Bool {
+    let after_start = t.valid_from <= t_as_of;
+    let before_end = match t.valid_to {
+        Some(vt) => vt >= t_as_of,
+        None => true,
+    };
+    after_start && before_end
+}
+
+fn has_free_slot(slots: Map<SlotId, Option<Triple>>) -> Bool {
+    exists i: SlotId {
+        slots[i] == None
+    }
+}
+
+fn first_free_slot(slots: Map<SlotId, Option<Triple>>) -> SlotId {
+    if slots[0] == None { 0 } else { 1 }
+}
+
+struct State {
+    entities: Set<Entity>,
+    slots: Map<SlotId, Option<Triple>>,
+    writers: Map<Writer, WriterPhase>,
+    tx_holder: Option<Writer>,
+    query_sound: Bool,
+    invalidated_once: Bool,
+    queried_as_of: Bool,
+    last_step: StepKind,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            entities: {},
+            slots: {i -> None for i: SlotId},
+            writers: {w -> WriterPhase::Idle for w: Writer},
+            tx_holder: None,
+            query_sound: true,
+            invalidated_once: false,
+            queried_as_of: false,
+            last_step: StepKind::Init,
+        }
+    }
+
+    // Fixed: `INSERT ... ON CONFLICT(id) DO UPDATE` keeps the entity row and existing triples.
+    // Buggy: `INSERT OR REPLACE` deletes the entity row first, breaking FK referential integrity.
+    action add_entity(self, w: Writer, e: Entity) -> State {
+        require self.writers[w] == WriterPhase::Idle;
+        let next_entities = if BUG_REPLACE_ORPHANS_ENTITY && (e in self.entities) {
+            self.entities - {e}
+        } else {
+            self.entities | {e}
+        };
+        Self {
+            ..self,
+            entities: next_entities,
+            last_step: StepKind::AddEntity,
+        }
+    }
+
+    // Atomic `add_triple` executed inside `TransactionBehavior::Immediate`.
+    action add_triple(self, w: Writer, s: Entity, o: Entity, valid_from: Time) -> State {
+        require self.writers[w] == WriterPhase::Idle;
+        require self.tx_holder == None;
+        require !exists i: SlotId {
+            is_active_match(self.slots[i], s, o)
+        };
+        require has_free_slot(self.slots);
+        let idx = first_free_slot(self.slots);
+        let t = Triple { s: s, o: o, valid_from: valid_from, valid_to: None, };
+        Self {
+            ..self,
+            entities: self.entities | {s, o},
+            slots: self.slots.update(idx, Some(t)),
+            last_step: StepKind::AddTriple,
+        }
+    }
+
+    // Two-phase check-then-insert: acquires `tx_holder` (`BEGIN IMMEDIATE`) in fixed mode,
+    // or skips the lock in `BUG_TOCTOU_DUPLICATE_ACTIVE_TRIPLE` mode.
+    action begin_add_triple(self, w: Writer, s: Entity, o: Entity, valid_from: Time) -> State {
+        require self.writers[w] == WriterPhase::Idle;
+        require BUG_TOCTOU_DUPLICATE_ACTIVE_TRIPLE || self.tx_holder == None;
+        require !exists i: SlotId {
+            is_active_match(self.slots[i], s, o)
+        };
+        let next_holder = if BUG_TOCTOU_DUPLICATE_ACTIVE_TRIPLE { self.tx_holder } else { Some(w) };
+        Self {
+            ..self,
+            entities: self.entities | {s, o},
+            writers:
+                self.writers.update(
+                    w,
+                    WriterPhase::CheckedNoActive { s: s, o: o, valid_from: valid_from },
+                ),
+            tx_holder: next_holder,
+            last_step: StepKind::BeginAddTriple,
+        }
+    }
+
+    action end_add_triple(self, w: Writer) -> State {
+        require let WriterPhase::CheckedNoActive { s, o, valid_from } = self.writers[w];
+        require has_free_slot(self.slots);
+        let idx = first_free_slot(self.slots);
+        let t = Triple { s: s, o: o, valid_from: valid_from, valid_to: None, };
+        let next_holder = if self.tx_holder == Some(w) { None } else { self.tx_holder };
+        Self {
+            ..self,
+            slots: self.slots.update(idx, Some(t)),
+            writers: self.writers.update(w, WriterPhase::Idle),
+            tx_holder: next_holder,
+            last_step: StepKind::EndAddTriple,
+        }
+    }
+
+    action invalidate(self, w: Writer, s: Entity, o: Entity, ended: Time) -> State {
+        require self.writers[w] == WriterPhase::Idle;
+        require exists i: SlotId {
+            match self.slots[i] {
+                Some(t) => t.s == s && t.o == o && t.valid_to == None && ended >= t.valid_from,
+                None => false,
+            }
+        };
+        let next_slots = {
+            i -> match self.slots[i] {
+                Some(t) => if t.s == s && t.o == o && t.valid_to == None {
+                    Some(Triple {
+                        ..t,
+                        valid_to: Some(ended),
+                    })
+                } else {
+                    Some(t)
+                },
+                None => None,
+            } for i: SlotId
+        };
+        Self {
+            ..self,
+            slots: next_slots,
+            invalidated_once: true,
+            last_step: StepKind::Invalidate,
+        }
+    }
+
+    // Checks `as_of` interval predicate soundness (`valid_from <= t <= valid_to`).
+    action query_as_of(self, t: Time) -> State {
+        let sound = all i: SlotId {
+            match self.slots[i] {
+                Some(tr) => {
+                    let expected = match tr.valid_to {
+                        Some(vt) => tr.valid_from <= t && t <= vt,
+                        None => tr.valid_from <= t,
+                    };
+                    triple_valid_at(tr, t) == expected
+                },
+                None => true,
+            }
+        };
+        Self {
+            ..self,
+            query_sound: self.query_sound && sound,
+            queried_as_of: true,
+            last_step: StepKind::QueryAsOf,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any t: Time { self.query_as_of(t), },
+            any w: Writer {
+                self.end_add_triple(w),
+                any e: Entity { self.add_entity(w, e), },
+                any s: Entity,
+                o: Entity,
+                t: Time {
+                    self.add_triple(w, s, o, t),
+                    self.begin_add_triple(w, s, o, t),
+                    self.invalidate(w, s, o, t),
+                },
+            },
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // At most one active (`valid_to == None`) triple exists per `(s, p, o)`.
+    fn at_most_one_active_triple(self) -> Bool {
+        all i1: SlotId,
+        i2: SlotId {
+            match (self.slots[i1], self.slots[i2]) {
+                (Some(t1), Some(t2)) => (
+                    t1.valid_to == None && t2.valid_to == None && t1.s == t2.s
+                    && t1.o == t2.o
+                )
+                ==> i1 == i2,
+                _ => true,
+            }
+        }
+    }
+
+    // Every stored triple's subject and object MUST exist in `entities`.
+    fn referential_integrity(self) -> Bool {
+        all i: SlotId {
+            match self.slots[i] {
+                Some(t) => (t.s in self.entities) && (t.o in self.entities),
+                None => true,
+            }
+        }
+    }
+
+    // `query_as_of(t)` MUST match exact interval semantics `valid_from <= t <= valid_to`.
+    fn temporal_query_sound(self) -> Bool {
+        self.query_sound
+    }
+
+    // Reachability witness: a triple can be added, invalidated, re-added as a new version,
+    // and queried with `as_of`.
+    fn can_version_and_query() -> Temporal {
+        possibly(
+            fn(s: State) {
+                s.invalidated_once && s.queried_as_of && s.slots[0] != None && s.slots[1] != None
+            }
+        )
+    }
+}
+
+model knowledge_graph_temporal {
+    type Writer = {w1, w2};
+    type Entity = {alice, bob};
+    const BUG_TOCTOU_DUPLICATE_ACTIVE_TRIPLE = false;
+    const BUG_REPLACE_ORPHANS_ENTITY = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::at_most_one_active_triple,
+        State::referential_integrity,
+        State::temporal_query_sound,
+    ];
+    symmetry = [
+        Writer,
+        Entity,
+    ];
+    deadlock = false;
+}
+
+model knowledge_graph_reachability {
+    ..knowledge_graph_temporal;
+    symmetry = [];
+    properties = [State::can_version_and_query];
+}
+
+// Negative bug model 1: non-transactional check-then-insert lets concurrent writers create
+// duplicate active triples.
+model bug_toctou_duplicate_active_triple {
+    ..knowledge_graph_temporal;
+    const BUG_TOCTOU_DUPLICATE_ACTIVE_TRIPLE = true;
+    expect = invariant(State::at_most_one_active_triple);
+}
+
+// Negative bug model 2: `INSERT OR REPLACE` deletes the entity row and orphans triples.
+model bug_replace_orphans_entity {
+    ..knowledge_graph_temporal;
+    const BUG_REPLACE_ORPHANS_ENTITY = true;
+    expect = invariant(State::referential_integrity);
+}

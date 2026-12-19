@@ -1,0 +1,104 @@
+name: Spock Formal Verification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "spec/**"
+      - "spock.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "bin/**"
+      - ".github/workflows/spock.yml"
+  push:
+    branches: [main]
+    paths:
+      - "spec/**"
+      - "spock.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "bin/**"
+      - ".github/workflows/spock.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spock-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  specs:
+    name: Spock Spec Check
+    runs-on: ubicloud-standard-4
+    env:
+      SPOCK_VERSION: v0.18.0
+      SPOCK_ASSET: spock-x86_64-unknown-linux-musl.tar.gz
+      SPOCK_SHA256: f7ae5ca79a7386361ebc39b60920ed438e6a8679867cfeaae2e8efba856f08ee
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install Spock
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL "https://github.com/leostera/spock/releases/download/${SPOCK_VERSION}/${SPOCK_ASSET}" -o "$tmp_dir/${SPOCK_ASSET}"
+          echo "${SPOCK_SHA256}  $tmp_dir/${SPOCK_ASSET}" | sha256sum -c -
+          tar -xzf "$tmp_dir/${SPOCK_ASSET}" -C "$tmp_dir"
+          mkdir -p "$HOME/.local/bin"
+          spock_bin="$(find "$tmp_dir" -type f -name spock -print -quit)"
+          install -m 0755 "$spock_bin" "$HOME/.local/bin/spock"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Spock formatting
+        run: spock fmt --check spec/
+
+      - name: Lint Spock specs
+        run: spock lint spec/
+
+      - name: Check all Spock models
+        run: spock check --quiet
+
+  trace:
+    name: Spock Trace Conformance
+    runs-on: ubicloud-standard-2
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: spock-trace
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+
+      - name: Run spock_trace conformance tests
+        run: cargo test --workspace --test 'spock_*'
+        env:
+          RUSTC_WRAPPER: "sccache"
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats

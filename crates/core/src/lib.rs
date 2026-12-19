@@ -13,7 +13,7 @@ pub use aaak::{
 pub use agent_sessions::{
     AgentSessionCheckpoint, AgentSessionCommit, AgentSessionSelection, AgentSessionStore,
     AgentSessionSyncOptions, AgentSessionSyncReport, sync_agent_sessions,
-    sync_agent_sessions_with_progress,
+    sync_agent_sessions_cancellable, sync_agent_sessions_with_progress,
 };
 pub use config::{
     AgentSessionSourcesConfig, AgentSessionsConfig, ClaudeSessionSourceConfig,
@@ -27,8 +27,8 @@ pub use knowledge_graph::{
     EntityRecord, FactRecord, KnowledgeGraph, KnowledgeGraphStats, RelationshipRecord,
 };
 pub use memory::{
-    ContentKind, Drawer, DrawerMetadata, MemoryStore, RoomStatus, SearchHit, SearchQuery,
-    StoreStatus,
+    ContentKind, Drawer, DrawerMetadata, MemoryStore, RoomGraphSummary, RoomStatus, SearchHit,
+    SearchQuery, StoreHealth, StoreStatus,
 };
 pub use project_miner::{
     MineOptions, MineSummary, RetrievalContext, mine_project, retrieval_text_for_content,

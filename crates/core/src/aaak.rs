@@ -2,9 +2,11 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use chrono::Utc;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::{DrawerMetadata, Result};
@@ -384,7 +386,8 @@ impl AaakDialect {
             return Some(code.clone());
         }
         for (key, code) in &self.entity_codes {
-            if key.to_lowercase() != *key && lowered.contains(&key.to_lowercase()) {
+            let key_lower = key.to_lowercase();
+            if key_lower != *key && lowered.contains(&key_lower) {
                 return Some(code.clone());
             }
         }
@@ -412,7 +415,13 @@ impl AaakDialect {
             let code = EMOTION_CODES
                 .iter()
                 .find_map(|(name, code)| (*name == emotion).then_some(*code))
-                .unwrap_or_else(|| &emotion[..emotion.len().min(4)]);
+                .unwrap_or_else(|| {
+                    let end = emotion
+                        .char_indices()
+                        .nth(4)
+                        .map_or(emotion.len(), |(idx, _)| idx);
+                    &emotion[..end]
+                });
             if !codes.iter().any(|existing| existing == code) {
                 codes.push(code.to_owned());
             }
@@ -504,9 +513,10 @@ impl AaakDialect {
                     {
                         score += 2;
                     }
+                    let quote_lower = quote.to_lowercase();
                     score += emotional_words
                         .iter()
-                        .filter(|word| quote.to_lowercase().contains(*word))
+                        .filter(|word| quote_lower.contains(*word))
                         .count() as i32
                         * 2;
                     if quote.len() > 20 {
@@ -799,11 +809,7 @@ impl AaakDialect {
                 if !hint.is_empty() {
                     parts.push(hint.clone());
                 }
-                if !quote.is_empty()
-                    && quote != hint
-                    && quote != zettel.title
-                    && quote != hint.as_str()
-                {
+                if !quote.is_empty() && quote != hint && quote != zettel.title {
                     parts.push(format!("\"{quote}\""));
                 }
                 if !sensitivity.is_empty() && !flags.contains("SENSITIVE") {
@@ -1014,8 +1020,9 @@ impl AaakDialect {
     }
 }
 
-fn stop_words() -> HashSet<&'static str> {
-    STOP_WORDS.iter().copied().collect()
+fn stop_words() -> &'static HashSet<&'static str> {
+    static STOP: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    STOP.get_or_init(|| STOP_WORDS.iter().copied().collect())
 }
 
 fn topic_tokens(text: &str) -> Vec<String> {
@@ -1032,9 +1039,10 @@ fn topic_tokens(text: &str) -> Vec<String> {
                 .map(|c| c.is_ascii_alphabetic())
                 .unwrap_or(false)
             {
-                tokens.push(current.clone());
+                tokens.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
             }
-            current.clear();
         }
     }
 
@@ -1155,30 +1163,24 @@ fn extract_single_quoted_fragments(text: &str) -> Vec<String> {
 }
 
 fn extract_speech_fragments(text: &str) -> Vec<String> {
-    let mut fragments = Vec::new();
-    let lowered = text.to_lowercase();
-    let markers = [
-        "says:",
-        "said:",
-        "articulates:",
-        "reveals:",
-        "admits:",
-        "confesses:",
-        "asks:",
-        "say:",
-    ];
+    static SPEECH_MARKER_RE: OnceLock<Regex> = OnceLock::new();
+    let regex = SPEECH_MARKER_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:says:|said:|articulates:|reveals:|admits:|confesses:|asks:|say:)")
+            .expect("speech marker regex is valid")
+    });
 
-    for marker in markers {
-        let mut offset = 0usize;
-        while let Some(found) = lowered[offset..].find(marker) {
-            let start = offset + found + marker.len();
-            let rest = text[start..].trim_start_matches([' ', '"', '\'']);
-            let end = rest.find(['.', '!', '?']).unwrap_or(rest.len()).min(55);
-            let fragment = rest[..end].trim().trim_matches(['"', '\'']);
-            if fragment.chars().count() >= 10 {
-                fragments.push(fragment.to_owned());
-            }
-            offset = start;
+    let mut fragments = Vec::new();
+    for mat in regex.find_iter(text) {
+        let rest = text[mat.end()..].trim_start_matches([' ', '"', '\'']);
+        let punct_end = rest.find(['.', '!', '?']).unwrap_or(rest.len());
+        let char_cap = rest
+            .char_indices()
+            .nth(55)
+            .map_or(rest.len(), |(idx, _)| idx);
+        let end = punct_end.min(char_cap);
+        let fragment = rest[..end].trim().trim_matches(['"', '\'']);
+        if fragment.chars().count() >= 10 {
+            fragments.push(fragment.to_owned());
         }
     }
 
@@ -1361,5 +1363,19 @@ mod tests {
         assert!(layer1.contains("ALC|Trust memory|\"I trust this system.\"|0.91|ORIGIN+CORE"));
         assert!(layer1.contains("=TUNNELS="));
         assert!(layer1.contains("reason"));
+    }
+
+    #[test]
+    fn non_ascii_emotions_and_speech_fragments_do_not_panic() {
+        let dialect = AaakDialect::default();
+        assert_eq!(
+            dialect.encode_emotions(["abcéfoo", "日本語テスト"]),
+            "abcé+日本語テ"
+        );
+
+        let text = format!("İstanbul İİİ says: \"{}\"!", "漢".repeat(40));
+        let fragments = super::extract_speech_fragments(&text);
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].chars().count(), 40);
     }
 }

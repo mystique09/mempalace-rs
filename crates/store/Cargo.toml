@@ -9,6 +9,7 @@ chrono.workspace = true
 model2vec-rs.workspace = true
 futures.workspace = true
 rusqlite.workspace = true
+tokio.workspace = true
 mempalace-core = { path = "../core" }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 

@@ -3,20 +3,20 @@ use std::{
     collections::{BinaryHeap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
     },
 };
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Weekday};
 use model2vec_rs::model::StaticModel;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter, types::Value};
 
 use mempalace_core::{
     AgentSessionCheckpoint, AgentSessionCommit, AgentSessionStore, ContentKind, Drawer,
-    DrawerMetadata, MemoryStore, MempalaceError, Result, RoomStatus, SearchHit, SearchQuery,
-    StoreStatus,
+    DrawerMetadata, MemoryStore, MempalaceError, Result, RoomGraphSummary, RoomStatus, SearchHit,
+    SearchQuery, StoreHealth, StoreStatus,
 };
 
 const DEFAULT_MODEL_REPO: &str = "minishlab/potion-code-16M-v2";
@@ -26,6 +26,12 @@ const EMBEDDING_REPRESENTATION_KEY: &str = "embedding_representation";
 const CURRENT_EMBEDDING_REPRESENTATION: &str = "content-kind-v3";
 const RRF_K: usize = 60;
 const AGENT_SESSION_EMBEDDING_BATCH_SIZE: usize = 64;
+const SQL_IN_CHUNK_SIZE: usize = 500;
+const DEFAULT_VECTOR_CACHE_MAX_MB: usize = 256;
+const PARALLEL_CACHE_THRESHOLD: usize = 4096;
+const REMINE_BATCH_SIZE: i64 = 256;
+
+static REMINE_TABLE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Schema DDL for the SQLite store.
 const SCHEMA_DDL: &str = "
@@ -95,6 +101,9 @@ CREATE TRIGGER IF NOT EXISTS drawers_au AFTER UPDATE OF content ON drawers BEGIN
 END;
 
 CREATE INDEX IF NOT EXISTS idx_drawers_wing_room ON drawers(wing, room);
+CREATE INDEX IF NOT EXISTS idx_drawers_source_file ON drawers(source_file) WHERE source_file IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_drawers_room ON drawers(room);
+CREATE INDEX IF NOT EXISTS idx_drawers_wing_room_kind ON drawers(wing, room, content_kind);
 ";
 
 /// Derive the local cache directory basename for a model repo slug.
@@ -126,7 +135,7 @@ fn stored_embedding_representation(conn: &Connection) -> Result<Option<String>> 
     }
 }
 
-fn migrate_schema(conn: &Connection) -> Result<()> {
+fn ensure_drawers_columns(conn: &Connection) -> Result<()> {
     let columns = {
         let mut statement = conn.prepare("PRAGMA table_info(drawers)")?;
         statement
@@ -146,6 +155,28 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
         backfill_legacy_content_kinds(&transaction)?;
         transaction.commit()?;
     }
+    Ok(())
+}
+
+fn ensure_legacy_drawers_migrated_before_schema(conn: &Connection) -> Result<()> {
+    let has_drawers: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'drawers')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_drawers {
+        ensure_drawers_columns(conn)?;
+    }
+    Ok(())
+}
+
+fn migrate_schema(conn: &Connection) -> Result<()> {
+    ensure_drawers_columns(conn)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_drawers_source_file ON drawers(source_file) WHERE source_file IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_drawers_room ON drawers(room);
+         CREATE INDEX IF NOT EXISTS idx_drawers_wing_room_kind ON drawers(wing, room, content_kind);",
+    )?;
     Ok(())
 }
 
@@ -254,16 +285,227 @@ fn initialize_embedding_representation(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn configure_connection(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
+fn content_kind_to_u8(kind: ContentKind) -> u8 {
+    match kind {
+        ContentKind::Code => 0,
+        ContentKind::Conversation => 1,
+        ContentKind::Documentation => 2,
+        ContentKind::Diary => 3,
+        ContentKind::Prose => 4,
+        ContentKind::Unknown => 5,
+    }
+}
+
+fn content_kind_from_u8(value: u8) -> ContentKind {
+    match value {
+        0 => ContentKind::Code,
+        1 => ContentKind::Conversation,
+        2 => ContentKind::Documentation,
+        3 => ContentKind::Diary,
+        4 => ContentKind::Prose,
+        _ => ContentKind::Unknown,
+    }
+}
+
+fn vector_cache_max_bytes() -> usize {
+    let max_mb = std::env::var("MEMPALACE_VECTOR_CACHE_MAX_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_VECTOR_CACHE_MAX_MB);
+    max_mb.saturating_mul(1024 * 1024)
+}
+
+fn intern_string(
+    dict: &mut Vec<String>,
+    map: &mut HashMap<String, u32>,
+    value: &str,
+) -> Option<u32> {
+    if let Some(&id) = map.get(value) {
+        return Some(id);
+    }
+    let id = u32::try_from(dict.len()).ok()?;
+    let owned = value.to_owned();
+    dict.push(owned.clone());
+    map.insert(owned, id);
+    Some(id)
+}
+
+struct VectorIndexCache {
+    data_version: i64,
+    write_epoch: u64,
+    dim: usize,
+    /// Pre-normalized contiguous flat buffer of length `rowids.len() * dim`.
+    vectors: Vec<f32>,
+    /// Sorted ascending rowids aligned with `vectors`, `kinds`, `wing_ids`, `room_ids`.
+    rowids: Vec<i64>,
+    kinds: Vec<u8>,
+    wing_ids: Vec<u32>,
+    room_ids: Vec<u32>,
+    wings: Vec<String>,
+    rooms: Vec<String>,
+    mismatched_rows: usize,
+}
+
+impl VectorIndexCache {
+    fn load(
+        conn: &Connection,
+        dim: usize,
+        write_epoch: u64,
+        max_bytes: usize,
+    ) -> Result<Option<Self>> {
+        if dim == 0 || max_bytes == 0 {
+            return Ok(None);
+        }
+        let total_rows: i64 =
+            conn.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?;
+        let total_rows_usize = usize::try_from(total_rows.max(0)).unwrap_or(usize::MAX);
+        let estimated_bytes = total_rows_usize
+            .checked_mul(dim)
+            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()));
+        if estimated_bytes.is_none_or(|bytes| bytes > max_bytes) {
+            return Ok(None);
+        }
+
+        let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let expected_bytes = dim.saturating_mul(std::mem::size_of::<f32>());
+
+        let mut vectors = Vec::with_capacity(total_rows_usize.saturating_mul(dim));
+        let mut rowids = Vec::with_capacity(total_rows_usize);
+        let mut kinds = Vec::with_capacity(total_rows_usize);
+        let mut wing_ids = Vec::with_capacity(total_rows_usize);
+        let mut room_ids = Vec::with_capacity(total_rows_usize);
+        let mut wings = Vec::new();
+        let mut rooms = Vec::new();
+        let mut wing_map = HashMap::new();
+        let mut room_map = HashMap::new();
+        let mut mismatched_rows = 0_usize;
+
+        let mut stmt = conn.prepare(
+            "SELECT rowid, embedding, content_kind, wing, room FROM drawers ORDER BY rowid",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut temp_vec = vec![0.0_f32; dim];
+
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            let blob = blob_ref(row, 1)?;
+            if blob.len() != expected_bytes {
+                mismatched_rows += 1;
+                continue;
+            }
+            let kind = ContentKind::from_db_str(str_ref(row, 2)?);
+            let wing = str_ref(row, 3)?;
+            let room = str_ref(row, 4)?;
+            let Some(wing_id) = intern_string(&mut wings, &mut wing_map, wing) else {
+                return Ok(None);
+            };
+            let Some(room_id) = intern_string(&mut rooms, &mut room_map, room) else {
+                return Ok(None);
+            };
+
+            let mut norm_sq = 0.0_f32;
+            let (chunks, _) = blob.as_chunks::<4>();
+            for (dst, chunk) in temp_vec.iter_mut().zip(chunks) {
+                let value = f32::from_le_bytes(*chunk);
+                *dst = value;
+                norm_sq += value * value;
+            }
+            if norm_sq > 0.0 {
+                let inv_norm = 1.0 / norm_sq.sqrt();
+                if inv_norm.is_finite() {
+                    for dst in &mut temp_vec {
+                        *dst *= inv_norm;
+                    }
+                } else {
+                    temp_vec.fill(0.0);
+                }
+            } else {
+                temp_vec.fill(0.0);
+            }
+
+            vectors.extend_from_slice(&temp_vec);
+            rowids.push(rowid);
+            kinds.push(content_kind_to_u8(kind));
+            wing_ids.push(wing_id);
+            room_ids.push(room_id);
+        }
+
+        Ok(Some(Self {
+            data_version,
+            write_epoch,
+            dim,
+            vectors,
+            rowids,
+            kinds,
+            wing_ids,
+            room_ids,
+            wings,
+            rooms,
+            mismatched_rows,
+        }))
+    }
+
+    fn is_coherent(&self, data_version: i64, write_epoch: u64, dim: usize) -> bool {
+        self.data_version == data_version && self.write_epoch == write_epoch && self.dim == dim
+    }
+
+    fn lookup_index(&self, rowid: i64) -> Option<usize> {
+        self.rowids.binary_search(&rowid).ok()
+    }
+
+    fn row_vector(&self, index: usize) -> Option<&[f32]> {
+        let start = index.checked_mul(self.dim)?;
+        let end = start.checked_add(self.dim)?;
+        self.vectors.get(start..end)
+    }
+
+    fn wing_id(&self, wing: &str) -> Option<u32> {
+        self.wings
+            .iter()
+            .position(|item| item == wing)
+            .and_then(|idx| u32::try_from(idx).ok())
+    }
+
+    fn room_id(&self, room: &str) -> Option<u32> {
+        self.rooms
+            .iter()
+            .position(|item| item == room)
+            .and_then(|idx| u32::try_from(idx).ok())
+    }
+}
+
 #[derive(Clone)]
 pub struct SqliteMemoryStore {
     embedder: Arc<EmbeddingBackend>,
     conn: Arc<Mutex<Connection>>,
     embedding_model: String,
+    remine_lock: Arc<tokio::sync::Mutex<()>>,
+    write_epoch: Arc<AtomicU64>,
+    mismatch_warned: Arc<AtomicBool>,
+    vector_cache_enabled: bool,
+    vector_cache: Arc<RwLock<Option<Arc<VectorIndexCache>>>>,
 }
 
 impl SqliteMemoryStore {
     pub fn embedding_dim(&self) -> Option<usize> {
         self.embedder.embedding_dim()
+    }
+
+    /// Enables or disables the bounded in-memory vector cache (disabled by default).
+    #[must_use]
+    pub fn with_vector_cache(mut self, enabled: bool) -> Self {
+        self.vector_cache_enabled = enabled;
+        self
     }
 
     pub fn new(
@@ -295,16 +537,15 @@ impl SqliteMemoryStore {
         }
 
         let conn = Connection::open(&db_path)?;
-
-        // Enable WAL mode for better concurrent access
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        configure_connection(&conn)?;
 
         // Keep each MCP process bounded. Exact search streams embedding blobs,
         // so a huge per-process SQLite cache/mmap provides little benefit.
         conn.execute_batch("PRAGMA mmap_size = 67108864;")?; // 64 MiB
         conn.execute_batch("PRAGMA cache_size = -16384;")?; // 16 MiB
 
-        // Create schema
+        // Create schema (migrate legacy drawers columns before creating column-dependent indexes)
+        ensure_legacy_drawers_migrated_before_schema(&conn)?;
         conn.execute_batch(SCHEMA_DDL)?;
         migrate_schema(&conn)?;
         initialize_legacy_embedding_model(&conn)?;
@@ -334,6 +575,11 @@ impl SqliteMemoryStore {
             }),
             conn: Arc::new(Mutex::new(conn)),
             embedding_model,
+            remine_lock: Arc::new(tokio::sync::Mutex::new(())),
+            write_epoch: Arc::new(AtomicU64::new(0)),
+            mismatch_warned: Arc::new(AtomicBool::new(false)),
+            vector_cache_enabled: false,
+            vector_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -347,674 +593,96 @@ impl SqliteMemoryStore {
         palace_path: impl Into<PathBuf>,
         embedding_model: impl Into<String>,
     ) -> Self {
+        Self::new_for_tests_with_dim(palace_path, embedding_model, 512)
+    }
+
+    #[cfg(test)]
+    fn new_for_tests_with_dim(
+        palace_path: impl Into<PathBuf>,
+        embedding_model: impl Into<String>,
+        dim: usize,
+    ) -> Self {
         let palace_path = palace_path.into();
         let db_path = palace_path.join("store.sqlite3");
         let conn = Connection::open(&db_path).unwrap();
+        configure_connection(&conn).unwrap();
+        ensure_legacy_drawers_migrated_before_schema(&conn).unwrap();
         conn.execute_batch(SCHEMA_DDL).unwrap();
         migrate_schema(&conn).unwrap();
         initialize_legacy_embedding_model(&conn).unwrap();
         initialize_embedding_representation(&conn).unwrap();
 
         Self {
-            embedder: Arc::new(EmbeddingBackend::Deterministic { dim: 512 }),
+            embedder: Arc::new(EmbeddingBackend::Deterministic { dim }),
             conn: Arc::new(Mutex::new(conn)),
             embedding_model: embedding_model.into(),
+            remine_lock: Arc::new(tokio::sync::Mutex::new(())),
+            write_epoch: Arc::new(AtomicU64::new(0)),
+            mismatch_warned: Arc::new(AtomicBool::new(false)),
+            vector_cache_enabled: false,
+            vector_cache: Arc::new(RwLock::new(None)),
         }
     }
 
-    fn ensure_embedding_metadata(&self, conn: &Connection, initialize: bool) -> Result<()> {
-        let stored = stored_embedding_model(conn)?;
-        match stored {
-            Some(stored) if stored != self.embedding_model => {
-                return Err(MempalaceError::Embedding(format!(
-                    "store embeddings use model '{stored}', but this process is configured for '{}'; reopen with --model {stored} or run a full `mempalace-rs --model {} remine`",
-                    self.embedding_model, self.embedding_model
-                )));
-            }
-            Some(_) => {}
-            None if initialize => {
-                conn.execute(
-                    "INSERT INTO store_metadata(key, value) VALUES (?1, ?2)",
-                    params![EMBEDDING_MODEL_KEY, self.embedding_model],
-                )?;
-            }
-            None => {}
-        }
-
-        let stored_representation = stored_embedding_representation(conn)?;
-        match stored_representation.as_deref() {
-            Some(CURRENT_EMBEDDING_REPRESENTATION) => Ok(()),
-            Some(stored) => Err(MempalaceError::Embedding(format!(
-                "store embeddings use representation '{stored}', but this version requires '{CURRENT_EMBEDDING_REPRESENTATION}'; run a full `mempalace-rs remine`"
-            ))),
-            None if initialize => {
-                let drawer_count: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?;
-                if drawer_count > 0 {
-                    return Err(MempalaceError::Embedding(
-                        "store embeddings use the legacy raw-content representation; run a full `mempalace-rs remine` before adding drawers"
-                            .to_owned(),
-                    ));
-                }
-                conn.execute(
-                    "INSERT INTO store_metadata(key, value) VALUES (?1, ?2)",
-                    params![
-                        EMBEDDING_REPRESENTATION_KEY,
-                        CURRENT_EMBEDDING_REPRESENTATION
-                    ],
-                )?;
-                Ok(())
-            }
-            None => {
-                let drawer_count: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?;
-                if drawer_count == 0 {
-                    Ok(())
-                } else {
-                    Err(MempalaceError::Embedding(
-                        "store embeddings use the legacy raw-content representation; run a full `mempalace-rs remine`"
-                            .to_owned(),
-                    ))
-                }
-            }
-        }
-    }
-
+    #[cfg(test)]
     fn with_conn<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Connection) -> Result<T>,
     {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| MempalaceError::LockPoisoned("sqlite_connection"))?;
-        f(&conn)
+        with_locked_conn(&self.conn, f)
     }
 
-    fn search_condition(query: &SearchQuery) -> Option<String> {
-        Self::search_condition_for(query, "")
+    async fn run_blocking<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|err| MempalaceError::TaskJoin(err.to_string()))?
     }
 
-    fn search_condition_for(query: &SearchQuery, prefix: &str) -> Option<String> {
+    async fn run_with_conn<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        self.run_blocking(move || with_locked_conn(&conn, f)).await
+    }
+
+    fn search_filter_parts(query: &SearchQuery, prefix: &str) -> (String, Vec<Value>) {
         let mut parts = Vec::new();
+        let mut values = Vec::new();
         if let Some(wing) = &query.wing {
-            parts.push(format!("{prefix}wing = '{}'", sql_escape(wing)));
+            parts.push(format!("{prefix}wing = ?"));
+            values.push(Value::Text(wing.clone()));
         }
         if let Some(room) = &query.room {
-            parts.push(format!("{prefix}room = '{}'", sql_escape(room)));
+            parts.push(format!("{prefix}room = ?"));
+            values.push(Value::Text(room.clone()));
         }
-        if parts.is_empty() {
-            None
+        (parts.join(" AND "), values)
+    }
+
+    fn search_filter_clause(query: &SearchQuery) -> (String, Vec<Value>) {
+        let (condition, values) = Self::search_filter_parts(query, "");
+        if condition.is_empty() {
+            (String::new(), values)
         } else {
-            Some(parts.join(" AND "))
+            (format!("WHERE {condition}"), values)
         }
     }
 
-    fn search_filter_clause(query: &SearchQuery) -> String {
-        Self::search_condition(query)
-            .map(|c| format!("WHERE {c}"))
-            .unwrap_or_default()
-    }
-
-    fn retrieval_limit(limit: usize) -> usize {
-        limit.min(1024).saturating_mul(8).clamp(1024, 8192)
-    }
-
-    /// Delete all drawers in a wing. Cascades to FTS via triggers.
-    /// Returns the number of deleted drawers.
-    pub async fn delete_wing(&self, wing: &str) -> Result<usize> {
-        self.with_conn(|conn| {
-            let deleted = conn.execute("DELETE FROM drawers WHERE wing = ?1", params![wing])?;
-            Ok(deleted)
-        })
-    }
-
-    pub async fn remine_all(&self, wing: Option<&str>) -> Result<usize> {
-        const BATCH_SIZE: i64 = 256;
-
-        let initial_model = self.with_conn(stored_embedding_model)?;
-        let initial_representation = self.with_conn(stored_embedding_representation)?;
-        if wing.is_some()
-            && (initial_model
-                .as_deref()
-                .is_some_and(|stored| stored != self.embedding_model)
-                || initial_representation.as_deref() != Some(CURRENT_EMBEDDING_REPRESENTATION))
-        {
-            return Err(MempalaceError::Embedding(
-                "changing the embedding model or representation requires a full remine without --wing"
-                    .to_owned(),
-            ));
-        }
-
-        self.with_conn(|conn| {
-            conn.execute_batch(
-                "CREATE TEMP TABLE IF NOT EXISTS embedding_migration (
-                    id TEXT PRIMARY KEY,
-                    embedding BLOB NOT NULL
-                 );
-                 DELETE FROM embedding_migration;",
-            )?;
-            Ok(())
-        })?;
-
-        let mut last_id: Option<String> = None;
-        let mut total = 0_usize;
-        loop {
-            let batch = self.with_conn(|conn| {
-                let (sql, wing_param): (&str, Option<&str>) = if wing.is_some() {
-                    (
-                        "SELECT id, content, retrieval_text, source_file, content_kind FROM drawers
-                         WHERE wing = ?1 AND (?2 IS NULL OR id > ?2)
-                         ORDER BY id LIMIT ?3",
-                        wing,
-                    )
-                } else {
-                    (
-                        "SELECT id, content, retrieval_text, source_file, content_kind FROM drawers
-                         WHERE (?2 IS NULL OR id > ?2)
-                         ORDER BY id LIMIT ?3",
-                        None,
-                    )
-                };
-                let mut statement = conn.prepare(sql)?;
-                let rows = statement
-                    .query_map(params![wing_param, last_id.as_deref(), BATCH_SIZE], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                            row.get::<_, String>(4)?,
-                        ))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })?;
-
-            if batch.is_empty() {
-                break;
-            }
-
-            let texts = batch
-                .iter()
-                .map(|(_, content, retrieval_text, source_file, content_kind)| {
-                    embedding_input(
-                        content,
-                        retrieval_text.as_deref(),
-                        source_file.as_deref(),
-                        content_kind.parse().unwrap_or(ContentKind::Unknown),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let vectors = self.embedder.embed_batch(&texts)?;
-            self.with_conn(|conn| {
-                let transaction = conn.unchecked_transaction()?;
-                for ((id, _, _, _, _), vector) in batch.iter().zip(&vectors) {
-                    transaction.execute(
-                        "INSERT INTO embedding_migration(id, embedding) VALUES (?1, ?2)",
-                        params![id, vector_to_blob(vector)],
-                    )?;
-                }
-                transaction.commit()?;
-                Ok(())
-            })?;
-
-            total += batch.len();
-            last_id = batch.last().map(|(id, _, _, _, _)| id.clone());
-        }
-
-        let result = self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction()?;
-            if stored_embedding_model(&transaction)? != initial_model {
-                return Err(MempalaceError::Embedding(
-                    "the embedding model changed during remine; retry the operation".to_owned(),
-                ));
-            }
-            if stored_embedding_representation(&transaction)? != initial_representation {
-                return Err(MempalaceError::Embedding(
-                    "the embedding representation changed during remine; retry the operation"
-                        .to_owned(),
-                ));
-            }
-
-            let current_count: i64 = if let Some(wing) = wing {
-                transaction.query_row(
-                    "SELECT COUNT(*) FROM drawers WHERE wing = ?1",
-                    params![wing],
-                    |row| row.get(0),
-                )?
-            } else {
-                transaction.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?
-            };
-            let matched_count: i64 = if let Some(wing) = wing {
-                transaction.query_row(
-                    "SELECT COUNT(*) FROM drawers AS d
-                     JOIN embedding_migration AS m ON m.id = d.id
-                     WHERE d.wing = ?1",
-                    params![wing],
-                    |row| row.get(0),
-                )?
-            } else {
-                transaction.query_row(
-                    "SELECT COUNT(*) FROM drawers AS d
-                     JOIN embedding_migration AS m ON m.id = d.id",
-                    [],
-                    |row| row.get(0),
-                )?
-            };
-            if current_count != total as i64 || matched_count != total as i64 {
-                return Err(MempalaceError::Embedding(
-                    "drawers changed during remine; no embeddings were replaced, retry the operation"
-                        .to_owned(),
-                ));
-            }
-
-            if let Some(wing) = wing {
-                transaction.execute(
-                    "UPDATE drawers SET embedding = (
-                        SELECT embedding FROM embedding_migration WHERE id = drawers.id
-                     ) WHERE wing = ?1",
-                    params![wing],
-                )?;
-            } else {
-                transaction.execute(
-                    "UPDATE drawers SET embedding = (
-                        SELECT embedding FROM embedding_migration WHERE id = drawers.id
-                     )",
-                    [],
-                )?;
-                transaction.execute(
-                    "INSERT INTO store_metadata(key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![EMBEDDING_MODEL_KEY, self.embedding_model],
-                )?;
-                transaction.execute(
-                    "INSERT INTO store_metadata(key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![
-                        EMBEDDING_REPRESENTATION_KEY,
-                        CURRENT_EMBEDDING_REPRESENTATION
-                    ],
-                )?;
-            }
-
-            transaction.commit()?;
-            Ok(())
-        });
-
-        let _ = self.with_conn(|conn| {
-            conn.execute_batch("DROP TABLE IF EXISTS temp.embedding_migration;")?;
-            Ok(())
-        });
-        result?;
-        Ok(total)
-    }
-}
-
-#[async_trait]
-impl MemoryStore for SqliteMemoryStore {
-    async fn add_drawer(&self, drawer: Drawer) -> Result<()> {
-        self.add_drawers(vec![drawer]).await
-    }
-
-    async fn add_drawers(&self, drawers: Vec<Drawer>) -> Result<()> {
-        if drawers.is_empty() {
-            return Ok(());
-        }
-
-        self.with_conn(|conn| self.ensure_embedding_metadata(conn, true))?;
-
-        let texts: Vec<String> = drawers
-            .iter()
-            .map(|drawer| {
-                embedding_input(
-                    &drawer.content,
-                    drawer.retrieval_text.as_deref(),
-                    drawer.metadata.source_file.as_deref(),
-                    drawer.metadata.content_kind,
-                )
-            })
-            .collect();
-        let vectors = self.embedder.embed_batch(&texts)?;
-
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-
-            for (drawer, vector) in drawers.iter().zip(vectors.iter()) {
-                let blob = vector_to_blob(vector);
-
-                tx.execute(
-                    "INSERT INTO drawers (id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at, embedding)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![
-                        drawer.id,
-                        drawer.content,
-                        drawer.retrieval_text,
-                        drawer.metadata.content_kind.to_string(),
-                        drawer.metadata.wing,
-                        drawer.metadata.room,
-                        drawer.metadata.source_file,
-                        drawer.metadata.chunk_index,
-                        drawer.metadata.added_by,
-                        drawer.metadata.filed_at,
-                        blob,
-                    ],
-                )?;
-            }
-
-            tx.commit()?;
-            Ok(())
-        })
-    }
-
-    async fn get_drawer(&self, drawer_id: &str) -> Result<Option<Drawer>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
-                     FROM drawers WHERE id = ?1",
-            )?;
-
-            let rows: Vec<_> = stmt
-                .query_map(params![drawer_id], row_to_drawer)?
-                .filter_map(|r| r.ok())
-                .collect();
-
-            Ok(rows.into_iter().next())
-        })
-    }
-
-    async fn delete_drawer(&self, drawer_id: &str) -> Result<bool> {
-        self.with_conn(|conn| {
-            let deleted = conn.execute("DELETE FROM drawers WHERE id = ?1", params![drawer_id])?;
-            Ok(deleted > 0)
-        })
-    }
-
-    async fn delete_source_file(&self, source_file: &str) -> Result<usize> {
-        self.with_conn(|conn| {
-            let deleted = conn.execute(
-                "DELETE FROM drawers WHERE source_file = ?1",
-                params![source_file],
-            )?;
-            Ok(deleted)
-        })
-    }
-
-    async fn list_drawers(&self, wing: Option<&str>) -> Result<Vec<Drawer>> {
-        self.with_conn(|conn| {
-            let (sql, params_vec): (String, Vec<String>) = if let Some(w) = wing {
-                (
-                    "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
-                     FROM drawers WHERE wing = ?1"
-                        .to_string(),
-                    vec![w.to_string()],
-                )
-            } else {
-                (
-                    "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
-                     FROM drawers"
-                        .to_string(),
-                    vec![],
-                )
-            };
-
-            let mut stmt = conn.prepare(&sql)?;
-
-            let param_refs: Vec<&dyn rusqlite::types::ToSql> = params_vec
-                .iter()
-                .map(|p| p as &dyn rusqlite::types::ToSql)
-                .collect();
-
-            let rows: Vec<_> = stmt
-                .query_map(param_refs.as_slice(), row_to_drawer)?
-                .filter_map(|r| r.ok())
-                .collect();
-
-            Ok(rows)
-        })
-    }
-
-    async fn search(&self, query: SearchQuery) -> Result<Vec<SearchHit>> {
-        if query.limit == 0 {
-            return Ok(Vec::new());
-        }
-
-        self.with_conn(|conn| self.ensure_embedding_metadata(conn, false))?;
-
-        let result_limit = query.limit.min(1024);
-        let retrieval_limit = Self::retrieval_limit(query.limit);
-        let query_views = query_embedding_views(&query.query);
-        let query_texts = query_views
-            .iter()
-            .map(|view| view.text.clone())
-            .collect::<Vec<_>>();
-        let query_vectors = self.embedder.embed_batch(&query_texts)?;
-        let original_query_vector = query_vectors
-            .first()
-            .ok_or_else(|| MempalaceError::Embedding("no query embedding returned".to_owned()))?;
-
-        self.with_conn(|conn| {
-            let filter_where = Self::search_filter_clause(&query);
-            let vector_sql = format!(
-                "SELECT rowid, embedding, content_kind FROM drawers {filter_where}"
-            );
-            let mut vector_stmt = conn.prepare(&vector_sql)?;
-            let mut vector_rows = vector_stmt.query([])?;
-            let mut vector_heaps = query_vectors
-                .iter()
-                .map(|_| BinaryHeap::with_capacity(retrieval_limit.saturating_add(1)))
-                .collect::<Vec<BinaryHeap<Reverse<VectorCandidate>>>>();
-
-            while let Some(row) = vector_rows.next()? {
-                let rowid: i64 = row.get(0)?;
-                let embedding: Vec<u8> = row.get(1)?;
-                let content_kind = row
-                    .get::<_, String>(2)?
-                    .parse()
-                    .unwrap_or(ContentKind::Unknown);
-                for ((query_vector, view), heap) in query_vectors
-                    .iter()
-                    .zip(&query_views)
-                    .zip(&mut vector_heaps)
-                {
-                    if !view.target.applies_to(content_kind) {
-                        continue;
-                    }
-                    let similarity = cosine_similarity_blob(query_vector, &embedding)?;
-                    retain_top_candidate(
-                        heap,
-                        VectorCandidate { rowid, similarity },
-                        retrieval_limit,
-                    );
-                }
-            }
-            let mut fused_scores = HashMap::<i64, f32>::new();
-            for (view_index, heap) in vector_heaps.into_iter().enumerate() {
-                let mut candidates = heap
-                    .into_iter()
-                    .map(|Reverse(candidate)| candidate)
-                    .collect::<Vec<_>>();
-                candidates.sort_by(|left, right| right.cmp(left));
-                let weight = query_views[view_index].weight;
-                for (rank, candidate) in candidates.iter().enumerate() {
-                    *fused_scores.entry(candidate.rowid).or_default() +=
-                        weight * reciprocal_rank_score(rank, RRF_K);
-                }
-            }
-
-            for ranked_rowids in fts_ranked_candidates(conn, &query, retrieval_limit)? {
-                for (rank, rowid) in ranked_rowids.rowids.into_iter().enumerate() {
-                    *fused_scores.entry(rowid).or_default() +=
-                        ranked_rowids.weight * reciprocal_rank_score(rank, RRF_K);
-                }
-            }
-            if fused_scores.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            let mut ordered_rowids = fused_scores.keys().copied().collect::<Vec<_>>();
-            ordered_rowids.sort_unstable();
-            let rowid_list = ordered_rowids
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let fetch_sql = format!(
-                "SELECT rowid, id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at, embedding
-                 FROM drawers WHERE rowid IN ({rowid_list})"
-            );
-            let mut fetch_stmt = conn.prepare(&fetch_sql)?;
-            let mut fetched_rows = fetch_stmt.query([])?;
-            let mut hits = Vec::with_capacity(ordered_rowids.len());
-
-            while let Some(row) = fetched_rows.next()? {
-                let rowid: i64 = row.get(0)?;
-                let embedding: Vec<u8> = row.get(11)?;
-                let score = cosine_similarity_blob(original_query_vector, &embedding)?;
-                let relevance = fused_scores[&rowid];
-                hits.push(SearchHit {
-                    drawer: row_to_drawer_offset(row, 1)?,
-                    score,
-                    relevance,
-                });
-            }
-
-            normalize_relevance_scores(&mut hits);
-            rerank_search_hits(&mut hits, &query);
-            hits.retain(|h| {
-                query
-                    .min_score
-                    .is_none_or(|threshold| h.score >= threshold)
-            });
-            hits.truncate(result_limit);
-
-            Ok(hits)
-        })
-    }
-
-    async fn status(&self) -> Result<StoreStatus> {
-        self.with_conn(|conn| {
-            let count: i64 =
-                conn.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?;
-            Ok(StoreStatus {
-                total_drawers: count as usize,
-            })
-        })
-    }
-
-    async fn has_source_file(&self, source_file: &str) -> Result<bool> {
-        self.with_conn(|conn| {
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM drawers WHERE source_file = ?1",
-                params![source_file],
-                |row| row.get(0),
-            )?;
-            Ok(count > 0)
-        })
-    }
-
-    async fn source_files(&self) -> Result<HashSet<String>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT source_file FROM drawers WHERE source_file IS NOT NULL",
-            )?;
-
-            let files: HashSet<String> = stmt
-                .query_map([], |row| row.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .collect();
-
-            Ok(files)
-        })
-    }
-
-    async fn room_counts(&self) -> Result<Vec<RoomStatus>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT wing, room, COUNT(*) as cnt FROM drawers GROUP BY wing, room ORDER BY wing, room",
-                )
-                ?;
-
-            let rows: Vec<_> = stmt
-                .query_map([], |row| {
-                    Ok(RoomStatus {
-                        wing: row.get(0)?,
-                        room: row.get(1)?,
-                        total_drawers: row.get::<_, i64>(2)? as usize,
-                    })
-                })
-                ?
-                .filter_map(|r| r.ok())
-                .collect();
-
-            Ok(rows)
-        })
-    }
-}
-
-#[async_trait]
-impl AgentSessionStore for SqliteMemoryStore {
-    async fn agent_session_checkpoint(
+    async fn commit_agent_session_sync_inner(
         &self,
-        adapter: &str,
-        source_key: &str,
-    ) -> Result<Option<AgentSessionCheckpoint>> {
-        self.with_conn(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT adapter, source_key, source_path, file_size, modified_ns,
-                        byte_offset, fingerprint, parser_version, cursor_json, updated_at
-                 FROM agent_session_sync_state
-                 WHERE adapter = ?1 AND source_key = ?2",
-            )?;
-            match statement.query_row(params![adapter, source_key], |row| {
-                Ok(AgentSessionCheckpoint {
-                    adapter: row.get(0)?,
-                    source_key: row.get(1)?,
-                    source_path: row.get(2)?,
-                    file_size: row.get::<_, i64>(3)?.max(0) as u64,
-                    modified_ns: row.get(4)?,
-                    byte_offset: row.get::<_, i64>(5)?.max(0) as u64,
-                    fingerprint: row.get(6)?,
-                    parser_version: row.get::<_, i64>(7)?.max(0) as u32,
-                    cursor_json: row.get(8)?,
-                    updated_at: row.get(9)?,
-                })
-            }) {
-                Ok(checkpoint) => Ok(Some(checkpoint)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(error) => Err(error.into()),
-            }
-        })
-    }
-
-    async fn agent_session_root_initialized(&self, adapter: &str, root: &str) -> Result<bool> {
-        self.with_conn(|conn| {
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM agent_session_sync_roots
-                 WHERE adapter = ?1 AND root_path = ?2",
-                params![adapter, root],
-                |row| row.get(0),
-            )?;
-            Ok(count > 0)
-        })
-    }
-
-    async fn mark_agent_session_root_initialized(&self, adapter: &str, root: &str) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO agent_session_sync_roots(adapter, root_path, initialized_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(adapter, root_path) DO UPDATE SET
-                    initialized_at = excluded.initialized_at",
-                params![adapter, root, chrono::Utc::now().to_rfc3339()],
-            )?;
-            Ok(())
-        })
-    }
-
-    async fn commit_agent_session_sync(&self, commit: AgentSessionCommit) -> Result<usize> {
-        self.with_conn(|conn| self.ensure_embedding_metadata(conn, true))?;
+        commit: AgentSessionCommit,
+        lease_owner: Option<String>,
+        now_ms: i64,
+    ) -> Result<usize> {
+        let embedding_model = self.embedding_model.clone();
+        self.run_with_conn(move |conn| ensure_embedding_metadata_for(conn, &embedding_model, true))
+            .await?;
         let texts = commit
             .drawers
             .iter()
@@ -1027,14 +695,41 @@ impl AgentSessionStore for SqliteMemoryStore {
                 )
             })
             .collect::<Vec<_>>();
-        let mut vectors = Vec::with_capacity(texts.len());
-        for batch in texts.chunks(AGENT_SESSION_EMBEDDING_BATCH_SIZE) {
-            vectors.extend(self.embedder.embed_batch(batch)?);
-        }
+        let embedder = Arc::clone(&self.embedder);
+        let vectors = self
+            .run_blocking(move || {
+                let mut vectors = Vec::with_capacity(texts.len());
+                for batch in texts.chunks(AGENT_SESSION_EMBEDDING_BATCH_SIZE) {
+                    vectors.extend(embedder.embed_batch(batch)?);
+                }
+                Ok(vectors)
+            })
+            .await?;
         let written = commit.drawers.len();
+        let write_epoch = Arc::clone(&self.write_epoch);
 
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction()?;
+        self.run_with_conn(move |conn| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            if let Some(owner) = lease_owner.as_deref() {
+                let holds_valid_lease: bool = transaction.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM agent_session_sync_leases
+                        WHERE lease_name = 'agent-sessions'
+                          AND owner = ?1
+                          AND expires_at_ms >= ?2
+                    )",
+                    params![owner, now_ms],
+                    |row| row.get(0),
+                )?;
+                if !holds_valid_lease {
+                    return Err(MempalaceError::AgentSessionSync(
+                        "agent-session synchronization lease was lost before commit".to_owned(),
+                    ));
+                }
+            }
             if commit.replace_source {
                 let previous_source = match transaction.query_row(
                     "SELECT source_path FROM agent_session_sync_state
@@ -1120,10 +815,1243 @@ impl AgentSessionStore for SqliteMemoryStore {
                 ],
             )?;
             transaction.commit()?;
+            if written > 0 || commit.replace_source {
+                write_epoch.fetch_add(1, AtomicOrdering::Release);
+            }
             Ok(())
-        })?;
+        })
+        .await?;
 
         Ok(written)
+    }
+
+    fn retrieval_limit(limit: usize) -> usize {
+        limit.min(1024).saturating_mul(8).clamp(1024, 8192)
+    }
+
+    fn ensure_or_refresh_vector_cache(
+        &self,
+        conn: &Connection,
+        dim: usize,
+    ) -> Result<Option<Arc<VectorIndexCache>>> {
+        if !self.vector_cache_enabled || dim == 0 {
+            return Ok(None);
+        }
+        let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let current_epoch = self.write_epoch.load(AtomicOrdering::Acquire);
+        {
+            let guard = self
+                .vector_cache
+                .read()
+                .map_err(|_| MempalaceError::LockPoisoned("vector_cache"))?;
+            if let Some(cache) = guard.as_ref()
+                && cache.is_coherent(data_version, current_epoch, dim)
+            {
+                return Ok(Some(Arc::clone(cache)));
+            }
+        }
+        let loaded = VectorIndexCache::load(conn, dim, current_epoch, vector_cache_max_bytes())?;
+        let mut guard = self
+            .vector_cache
+            .write()
+            .map_err(|_| MempalaceError::LockPoisoned("vector_cache"))?;
+        match loaded {
+            Some(cache) => {
+                let arc = Arc::new(cache);
+                *guard = Some(Arc::clone(&arc));
+                Ok(Some(arc))
+            }
+            None => {
+                *guard = None;
+                Ok(None)
+            }
+        }
+    }
+
+    fn warn_mismatched_once(&self, mismatched_rows: usize, expected_dim: usize) {
+        if !self.mismatch_warned.swap(true, AtomicOrdering::Relaxed) {
+            eprintln!(
+                "warning: skipped {mismatched_rows} drawer(s) with mismatched embedding dimensions (expected {expected_dim} dims); run `mempalace-rs remine --mismatched`"
+            );
+        }
+    }
+
+    /// Inspects store embedding metadata, dimension mismatches, and vector cache state.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite queries fail or the blocking task cannot join.
+    pub async fn health(&self) -> Result<StoreHealth> {
+        let configured_model = self.embedding_model.clone();
+        let embedding_dim = self.embedder.embedding_dim();
+        let vector_cache_enabled = self.vector_cache_enabled;
+        let vector_cache = Arc::clone(&self.vector_cache);
+
+        self.run_with_conn(move |conn| {
+            let embedding_model = stored_embedding_model(conn)?;
+            let embedding_representation = stored_embedding_representation(conn)?;
+            let mismatched_embedding_rows = if let Some(dim) = embedding_dim.filter(|&d| d > 0) {
+                let expected_bytes = (dim as i64).saturating_mul(std::mem::size_of::<f32>() as i64);
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM drawers WHERE length(embedding) != ?1",
+                    params![expected_bytes],
+                    |row| row.get(0),
+                )?;
+                count.max(0) as usize
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT length(embedding), COUNT(*) FROM drawers GROUP BY length(embedding)",
+                )?;
+                let counts = stmt
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if counts.len() <= 1 {
+                    0
+                } else {
+                    let total: i64 = counts.iter().map(|(_, count)| *count).sum();
+                    let majority = counts.iter().map(|(_, count)| *count).max().unwrap_or(0);
+                    (total - majority).max(0) as usize
+                }
+            };
+            let vector_cache_rows = vector_cache
+                .read()
+                .map_err(|_| MempalaceError::LockPoisoned("vector_cache"))?
+                .as_ref()
+                .map_or(0, |cache| cache.rowids.len());
+
+            Ok(StoreHealth {
+                embedding_model,
+                configured_model,
+                embedding_dim,
+                embedding_representation,
+                mismatched_embedding_rows,
+                vector_cache_enabled,
+                vector_cache_rows,
+            })
+        })
+        .await
+    }
+
+    /// Delete all drawers in a wing. Cascades to FTS via triggers.
+    /// Returns the number of deleted drawers.
+    pub async fn delete_wing(&self, wing: &str) -> Result<usize> {
+        let wing = wing.to_owned();
+        let write_epoch = Arc::clone(&self.write_epoch);
+        self.run_with_conn(move |conn| {
+            let deleted = conn.execute("DELETE FROM drawers WHERE wing = ?1", params![wing])?;
+            if deleted > 0 {
+                write_epoch.fetch_add(1, AtomicOrdering::Release);
+            }
+            Ok(deleted)
+        })
+        .await
+    }
+
+    /// Re-embeds only drawers whose stored embedding blob byte length does not match the model dimension.
+    ///
+    /// # Errors
+    /// Returns an error if the model or representation metadata mismatches, embedding fails,
+    /// or SQLite returns an error.
+    pub async fn remine_mismatched(&self, wing: Option<&str>) -> Result<usize> {
+        let _remine_guard = self.remine_lock.lock().await;
+        let wing = wing.map(str::to_owned);
+        let embedding_model = self.embedding_model.clone();
+
+        let (initial_model, initial_representation) = self
+            .run_with_conn(|conn| {
+                Ok((
+                    stored_embedding_model(conn)?,
+                    stored_embedding_representation(conn)?,
+                ))
+            })
+            .await?;
+        if initial_model
+            .as_deref()
+            .is_some_and(|stored| stored != embedding_model)
+            || initial_representation
+                .as_deref()
+                .is_some_and(|stored| stored != CURRENT_EMBEDDING_REPRESENTATION)
+        {
+            return Err(MempalaceError::Embedding(
+                "changing the embedding model or representation requires a full remine without --mismatched"
+                    .to_owned(),
+            ));
+        }
+
+        let embedder = Arc::clone(&self.embedder);
+        let dim = self.run_blocking(move || embedder.probe_dim()).await?;
+        if dim == 0 {
+            return Err(MempalaceError::Embedding(
+                "embedding model returned zero dimensions".to_owned(),
+            ));
+        }
+        let expected_bytes = (dim as i64).saturating_mul(std::mem::size_of::<f32>() as i64);
+
+        let mut last_rowid: Option<i64> = None;
+        let mut updated = 0_usize;
+
+        loop {
+            let wing_filter = wing.clone();
+            let batch = self
+                .run_with_conn(move |conn| {
+                    let mut sql = String::from(
+                        "SELECT rowid, id, content, retrieval_text, source_file, content_kind
+                         FROM drawers
+                         WHERE length(embedding) != ?",
+                    );
+                    let mut bind = vec![Value::Integer(expected_bytes)];
+                    if let Some(wing) = wing_filter {
+                        sql.push_str(" AND wing = ?");
+                        bind.push(Value::Text(wing));
+                    }
+                    if let Some(cursor) = last_rowid {
+                        sql.push_str(" AND rowid > ?");
+                        bind.push(Value::Integer(cursor));
+                    }
+                    sql.push_str(" ORDER BY rowid LIMIT ?");
+                    bind.push(Value::Integer(REMINE_BATCH_SIZE));
+
+                    let mut statement = conn.prepare(&sql)?;
+                    let rows = statement
+                        .query_map(params_from_iter(bind), |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                                row.get::<_, String>(5)?,
+                            ))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                })
+                .await?;
+
+            if batch.is_empty() {
+                break;
+            }
+
+            let texts = batch
+                .iter()
+                .map(
+                    |(_, _, content, retrieval_text, source_file, content_kind)| {
+                        embedding_input(
+                            content,
+                            retrieval_text.as_deref(),
+                            source_file.as_deref(),
+                            ContentKind::from_db_str(content_kind),
+                        )
+                    },
+                )
+                .collect::<Vec<_>>();
+            let embedder = Arc::clone(&self.embedder);
+            let vectors = self
+                .run_blocking(move || embedder.embed_batch(&texts))
+                .await?;
+
+            last_rowid = batch.last().map(|(rowid, ..)| *rowid);
+            let rowids = batch.iter().map(|(rowid, ..)| *rowid).collect::<Vec<_>>();
+            let batch_len = rowids.len();
+            let write_epoch = Arc::clone(&self.write_epoch);
+
+            self.run_with_conn(move |conn| {
+                let transaction = conn.unchecked_transaction()?;
+                {
+                    let mut update = transaction
+                        .prepare("UPDATE drawers SET embedding = ?1 WHERE rowid = ?2")?;
+                    for (rowid, vector) in rowids.into_iter().zip(&vectors) {
+                        update.execute(params![vector_to_blob(vector), rowid])?;
+                    }
+                }
+                transaction.commit()?;
+                write_epoch.fetch_add(1, AtomicOrdering::Release);
+                Ok(())
+            })
+            .await?;
+
+            updated += batch_len;
+        }
+
+        if updated > 0 {
+            self.mismatch_warned.store(false, AtomicOrdering::Relaxed);
+        }
+        Ok(updated)
+    }
+
+    pub async fn remine_all(&self, wing: Option<&str>) -> Result<usize> {
+        let _remine_guard = self.remine_lock.lock().await;
+        let table_id = REMINE_TABLE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let temp_table = format!("embedding_migration_{table_id}");
+
+        let result = self.remine_all_inner(wing, &temp_table).await;
+        let drop_sql = format!("DROP TABLE IF EXISTS temp.{temp_table};");
+        let _ = self
+            .run_with_conn(move |conn| {
+                conn.execute_batch(&drop_sql)?;
+                Ok(())
+            })
+            .await;
+        result
+    }
+
+    async fn remine_all_inner(&self, wing: Option<&str>, temp_table: &str) -> Result<usize> {
+        let embedding_model = self.embedding_model.clone();
+        let (initial_model, initial_representation) = self
+            .run_with_conn(|conn| {
+                Ok((
+                    stored_embedding_model(conn)?,
+                    stored_embedding_representation(conn)?,
+                ))
+            })
+            .await?;
+        if wing.is_some()
+            && (initial_model
+                .as_deref()
+                .is_some_and(|stored| stored != embedding_model)
+                || initial_representation.as_deref() != Some(CURRENT_EMBEDDING_REPRESENTATION))
+        {
+            return Err(MempalaceError::Embedding(
+                "changing the embedding model or representation requires a full remine without --wing"
+                    .to_owned(),
+            ));
+        }
+
+        let create_sql = format!(
+            "CREATE TEMP TABLE {temp_table} (
+                id TEXT PRIMARY KEY,
+                embedding BLOB NOT NULL
+             );"
+        );
+        self.run_with_conn(move |conn| {
+            conn.execute_batch(&create_sql)?;
+            Ok(())
+        })
+        .await?;
+
+        let wing_owned = wing.map(str::to_owned);
+        let mut last_rowid: Option<i64> = None;
+        let mut total = 0_usize;
+        let insert_sql = format!("INSERT INTO {temp_table}(id, embedding) VALUES (?1, ?2)");
+
+        loop {
+            let wing_filter = wing_owned.clone();
+            let batch = self
+                .run_with_conn(move |conn| {
+                    let mut sql = String::from(
+                        "SELECT rowid, id, content, retrieval_text, source_file, content_kind
+                         FROM drawers",
+                    );
+                    let mut conditions = Vec::new();
+                    let mut bind = Vec::new();
+                    if let Some(wing) = wing_filter {
+                        conditions.push("wing = ?");
+                        bind.push(Value::Text(wing));
+                    }
+                    if let Some(cursor) = last_rowid {
+                        conditions.push("rowid > ?");
+                        bind.push(Value::Integer(cursor));
+                    }
+                    if !conditions.is_empty() {
+                        sql.push_str(" WHERE ");
+                        sql.push_str(&conditions.join(" AND "));
+                    }
+                    sql.push_str(" ORDER BY rowid LIMIT ?");
+                    bind.push(Value::Integer(REMINE_BATCH_SIZE));
+
+                    let mut statement = conn.prepare(&sql)?;
+                    let rows = statement
+                        .query_map(params_from_iter(bind), |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                                row.get::<_, String>(5)?,
+                            ))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                })
+                .await?;
+
+            if batch.is_empty() {
+                break;
+            }
+
+            let texts = batch
+                .iter()
+                .map(
+                    |(_, _, content, retrieval_text, source_file, content_kind)| {
+                        embedding_input(
+                            content,
+                            retrieval_text.as_deref(),
+                            source_file.as_deref(),
+                            ContentKind::from_db_str(content_kind),
+                        )
+                    },
+                )
+                .collect::<Vec<_>>();
+            let embedder = Arc::clone(&self.embedder);
+            let vectors = self
+                .run_blocking(move || embedder.embed_batch(&texts))
+                .await?;
+
+            last_rowid = batch.last().map(|(rowid, ..)| *rowid);
+            let batch_len = batch.len();
+            let ids = batch.into_iter().map(|(_, id, ..)| id).collect::<Vec<_>>();
+            let insert_sql_owned = insert_sql.clone();
+
+            self.run_with_conn(move |conn| {
+                let transaction = conn.unchecked_transaction()?;
+                {
+                    let mut insert = transaction.prepare(&insert_sql_owned)?;
+                    for (id, vector) in ids.into_iter().zip(&vectors) {
+                        insert.execute(params![id, vector_to_blob(vector)])?;
+                    }
+                }
+                transaction.commit()?;
+                Ok(())
+            })
+            .await?;
+
+            total += batch_len;
+        }
+
+        let temp_table_owned = temp_table.to_owned();
+        let write_epoch = Arc::clone(&self.write_epoch);
+        let mismatch_warned = Arc::clone(&self.mismatch_warned);
+        let wing_commit = wing_owned;
+
+        self.run_with_conn(move |conn| {
+            let transaction = conn.unchecked_transaction()?;
+            if stored_embedding_model(&transaction)? != initial_model {
+                return Err(MempalaceError::Embedding(
+                    "the embedding model changed during remine; retry the operation".to_owned(),
+                ));
+            }
+            if stored_embedding_representation(&transaction)? != initial_representation {
+                return Err(MempalaceError::Embedding(
+                    "the embedding representation changed during remine; retry the operation"
+                        .to_owned(),
+                ));
+            }
+
+            let current_count: i64 = if let Some(wing) = &wing_commit {
+                transaction.query_row(
+                    "SELECT COUNT(*) FROM drawers WHERE wing = ?1",
+                    params![wing],
+                    |row| row.get(0),
+                )?
+            } else {
+                transaction.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?
+            };
+            let matched_count: i64 = if let Some(wing) = &wing_commit {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM drawers AS d
+                     JOIN {temp_table_owned} AS m ON m.id = d.id
+                     WHERE d.wing = ?1"
+                );
+                transaction.query_row(&sql, params![wing], |row| row.get(0))?
+            } else {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM drawers AS d
+                     JOIN {temp_table_owned} AS m ON m.id = d.id"
+                );
+                transaction.query_row(&sql, [], |row| row.get(0))?
+            };
+            if current_count != total as i64 || matched_count != total as i64 {
+                return Err(MempalaceError::Embedding(
+                    "drawers changed during remine; no embeddings were replaced, retry the operation"
+                        .to_owned(),
+                ));
+            }
+
+            if let Some(wing) = &wing_commit {
+                let sql = format!(
+                    "UPDATE drawers SET embedding = (
+                        SELECT embedding FROM {temp_table_owned} WHERE id = drawers.id
+                     ) WHERE wing = ?1"
+                );
+                transaction.execute(&sql, params![wing])?;
+            } else {
+                let sql = format!(
+                    "UPDATE drawers SET embedding = (
+                        SELECT embedding FROM {temp_table_owned} WHERE id = drawers.id
+                     )"
+                );
+                transaction.execute(&sql, [])?;
+                transaction.execute(
+                    "INSERT INTO store_metadata(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![EMBEDDING_MODEL_KEY, embedding_model],
+                )?;
+                transaction.execute(
+                    "INSERT INTO store_metadata(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![
+                        EMBEDDING_REPRESENTATION_KEY,
+                        CURRENT_EMBEDDING_REPRESENTATION
+                    ],
+                )?;
+            }
+
+            transaction.commit()?;
+            write_epoch.fetch_add(1, AtomicOrdering::Release);
+            if wing_commit.is_none() {
+                mismatch_warned.store(false, AtomicOrdering::Relaxed);
+            }
+            Ok(())
+        })
+        .await?;
+
+        Ok(total)
+    }
+}
+
+#[async_trait]
+impl MemoryStore for SqliteMemoryStore {
+    async fn add_drawer(&self, drawer: Drawer) -> Result<()> {
+        self.add_drawers(vec![drawer]).await
+    }
+
+    async fn add_drawers(&self, drawers: Vec<Drawer>) -> Result<()> {
+        if drawers.is_empty() {
+            return Ok(());
+        }
+
+        let embedding_model = self.embedding_model.clone();
+        self.run_with_conn(move |conn| ensure_embedding_metadata_for(conn, &embedding_model, true))
+            .await?;
+
+        let texts: Vec<String> = drawers
+            .iter()
+            .map(|drawer| {
+                embedding_input(
+                    &drawer.content,
+                    drawer.retrieval_text.as_deref(),
+                    drawer.metadata.source_file.as_deref(),
+                    drawer.metadata.content_kind,
+                )
+            })
+            .collect();
+        let embedder = Arc::clone(&self.embedder);
+        let vectors = self
+            .run_blocking(move || embedder.embed_batch(&texts))
+            .await?;
+        let write_epoch = Arc::clone(&self.write_epoch);
+
+        self.run_with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT INTO drawers (id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at, embedding)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )?;
+                for (drawer, vector) in drawers.iter().zip(vectors.iter()) {
+                    let blob = vector_to_blob(vector);
+                    insert.execute(params![
+                        drawer.id,
+                        drawer.content,
+                        drawer.retrieval_text,
+                        drawer.metadata.content_kind.to_string(),
+                        drawer.metadata.wing,
+                        drawer.metadata.room,
+                        drawer.metadata.source_file,
+                        drawer.metadata.chunk_index,
+                        drawer.metadata.added_by,
+                        drawer.metadata.filed_at,
+                        blob,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            write_epoch.fetch_add(1, AtomicOrdering::Release);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_drawer(&self, drawer_id: &str) -> Result<Option<Drawer>> {
+        let drawer_id = drawer_id.to_owned();
+        self.run_with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
+                 FROM drawers WHERE id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![drawer_id], row_to_drawer)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows.into_iter().next())
+        })
+        .await
+    }
+
+    async fn delete_drawer(&self, drawer_id: &str) -> Result<bool> {
+        let drawer_id = drawer_id.to_owned();
+        let write_epoch = Arc::clone(&self.write_epoch);
+        self.run_with_conn(move |conn| {
+            let deleted = conn.execute("DELETE FROM drawers WHERE id = ?1", params![drawer_id])?;
+            if deleted > 0 {
+                write_epoch.fetch_add(1, AtomicOrdering::Release);
+            }
+            Ok(deleted > 0)
+        })
+        .await
+    }
+
+    async fn delete_source_file(&self, source_file: &str) -> Result<usize> {
+        let source_file = source_file.to_owned();
+        let write_epoch = Arc::clone(&self.write_epoch);
+        self.run_with_conn(move |conn| {
+            let deleted = conn.execute(
+                "DELETE FROM drawers WHERE source_file = ?1",
+                params![source_file],
+            )?;
+            if deleted > 0 {
+                write_epoch.fetch_add(1, AtomicOrdering::Release);
+            }
+            Ok(deleted)
+        })
+        .await
+    }
+
+    async fn list_drawers(&self, wing: Option<&str>) -> Result<Vec<Drawer>> {
+        let wing = wing.map(str::to_owned);
+        self.run_with_conn(move |conn| {
+            let (sql, params_vec): (&str, Vec<Value>) = if let Some(w) = wing {
+                (
+                    "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
+                     FROM drawers WHERE wing = ?",
+                    vec![Value::Text(w)],
+                )
+            } else {
+                (
+                    "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
+                     FROM drawers",
+                    Vec::new(),
+                )
+            };
+
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt
+                .query_map(params_from_iter(params_vec), row_to_drawer)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn search(&self, query: SearchQuery) -> Result<Vec<SearchHit>> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let embedding_model = self.embedding_model.clone();
+        self.run_with_conn(move |conn| {
+            ensure_embedding_metadata_for(conn, &embedding_model, false)
+        })
+        .await?;
+
+        let result_limit = query.limit.min(1024);
+        let retrieval_limit = Self::retrieval_limit(query.limit);
+        let query_views = query_embedding_views(&query.query);
+        let query_texts = query_views
+            .iter()
+            .map(|view| view.text.clone())
+            .collect::<Vec<_>>();
+        let embedder = Arc::clone(&self.embedder);
+        let query_vectors = self
+            .run_blocking(move || embedder.embed_batch(&query_texts))
+            .await?;
+        let query_dim = query_vectors
+            .first()
+            .ok_or_else(|| MempalaceError::Embedding("no query embedding returned".to_owned()))?
+            .len();
+        if query_dim == 0 {
+            return Err(MempalaceError::Embedding(
+                "query embedding has zero dimensions".to_owned(),
+            ));
+        }
+        let expected_bytes = query_dim.saturating_mul(std::mem::size_of::<f32>());
+
+        let query_is_nonzero = query_vectors
+            .iter()
+            .map(|vector| vector.iter().any(|&v| v != 0.0))
+            .collect::<Vec<_>>();
+        let norm_queries = query_vectors
+            .iter()
+            .map(|vector| normalize_vector_slice(vector))
+            .collect::<Vec<_>>();
+
+        // Check/refresh warm vector cache under a brief connection lock, then score outside the lock.
+        let cached_index = if self.vector_cache_enabled {
+            let store_clone = self.clone();
+            let conn = Arc::clone(&self.conn);
+            self.run_blocking(move || {
+                with_locked_conn(&conn, |conn| {
+                    store_clone.ensure_or_refresh_vector_cache(conn, query_dim)
+                })
+            })
+            .await?
+        } else {
+            None
+        };
+
+        // Decide whether the warm cache can satisfy this query directly.
+        let has_metadata_filter = query.wing.is_some() || query.room.is_some();
+        let use_cache = cached_index.as_ref().is_some_and(|cache| {
+            cache.dim == query_dim && (!has_metadata_filter || cache.mismatched_rows == 0)
+        });
+
+        let (
+            vector_heaps,
+            mut known_scores,
+            valid_rows,
+            mut mismatched_rows,
+            cache_meta,
+            filtered_kinds,
+            scan_has_code,
+            scan_has_general,
+        ) = if use_cache {
+            let Some(cache) = cached_index else {
+                return Ok(Vec::new());
+            };
+            let wing_id = match query.wing.as_deref() {
+                Some(wing) => match cache.wing_id(wing) {
+                    Some(id) => Some(id),
+                    None => return Ok(Vec::new()),
+                },
+                None => None,
+            };
+            let room_id = match query.room.as_deref() {
+                Some(room) => match cache.room_id(room) {
+                    Some(id) => Some(id),
+                    None => return Ok(Vec::new()),
+                },
+                None => None,
+            };
+            let cache_for_score = Arc::clone(&cache);
+            let norm_queries_for_score = norm_queries.clone();
+            let query_views_targets = query_views.iter().map(|v| v.target).collect::<Vec<_>>();
+            let query_is_nonzero_for_score = query_is_nonzero.clone();
+            let (heaps, valid_count, has_code, has_general) = self
+                .run_blocking(move || {
+                    Ok(score_cache(
+                        &cache_for_score,
+                        &norm_queries_for_score,
+                        &query_views_targets,
+                        &query_is_nonzero_for_score,
+                        wing_id,
+                        room_id,
+                        retrieval_limit,
+                    ))
+                })
+                .await?;
+            let mismatched = cache.mismatched_rows;
+            let known = HashMap::<i64, f32>::new();
+            (
+                heaps,
+                known,
+                valid_count,
+                mismatched,
+                Some((cache, wing_id, room_id)),
+                None,
+                has_code,
+                has_general,
+            )
+        } else {
+            let conn = Arc::clone(&self.conn);
+            let query_for_scan = query.clone();
+            let norm_queries_for_scan = norm_queries.clone();
+            let query_views_targets = query_views.iter().map(|v| v.target).collect::<Vec<_>>();
+            let query_is_nonzero_for_scan = query_is_nonzero.clone();
+            let (heaps, valid_count, mismatched, kinds_map, has_code, has_general) = self
+                .run_blocking(move || {
+                    with_locked_conn(&conn, |conn| {
+                        let (filter_where, filter_params) =
+                            SqliteMemoryStore::search_filter_clause(&query_for_scan);
+                        let vector_sql = format!(
+                            "SELECT rowid, embedding, content_kind FROM drawers {filter_where}"
+                        );
+                        let mut vector_stmt = conn.prepare(&vector_sql)?;
+                        let mut vector_rows = vector_stmt.query(params_from_iter(filter_params))?;
+                        let mut heaps = query_views_targets
+                            .iter()
+                            .map(|_| BinaryHeap::with_capacity(retrieval_limit.saturating_add(1)))
+                            .collect::<Vec<BinaryHeap<Reverse<VectorCandidate>>>>();
+                        let view_count = query_views_targets.len();
+                        let mut active_mask = vec![false; view_count];
+                        let mut view_scores = vec![0.0_f32; view_count];
+                        let mut valid_rows = 0_usize;
+                        let mut mismatched_rows = 0_usize;
+                        let mut has_code = false;
+                        let mut has_general = false;
+                        let track_filtered_kinds =
+                            query_for_scan.wing.is_some() || query_for_scan.room.is_some();
+                        let mut filtered_kinds = if track_filtered_kinds {
+                            Some(HashMap::<i64, ContentKind>::new())
+                        } else {
+                            None
+                        };
+
+                        while let Some(row) = vector_rows.next()? {
+                            let rowid: i64 = row.get(0)?;
+                            let blob = blob_ref(row, 1)?;
+                            if blob.len() != expected_bytes {
+                                mismatched_rows += 1;
+                                continue;
+                            }
+                            let content_kind = ContentKind::from_db_str(str_ref(row, 2)?);
+                            valid_rows += 1;
+                            if content_kind == ContentKind::Code {
+                                has_code = true;
+                            } else {
+                                has_general = true;
+                            }
+                            if let Some(map) = filtered_kinds.as_mut() {
+                                map.insert(rowid, content_kind);
+                            }
+
+                            let mut any_active = false;
+                            for (idx, target) in query_views_targets.iter().enumerate() {
+                                let active = target.applies_to(content_kind)
+                                    && query_is_nonzero_for_scan[idx];
+                                active_mask[idx] = active;
+                                any_active |= active;
+                            }
+                            if any_active {
+                                score_blob_multiview(
+                                    blob,
+                                    &norm_queries_for_scan,
+                                    &active_mask,
+                                    &mut view_scores,
+                                );
+                            }
+                            for ((target, &is_nonzero), (heap, &similarity)) in query_views_targets
+                                .iter()
+                                .zip(&query_is_nonzero_for_scan)
+                                .zip(heaps.iter_mut().zip(&view_scores))
+                            {
+                                if !target.applies_to(content_kind) {
+                                    continue;
+                                }
+                                let sim = if is_nonzero { similarity } else { 0.0 };
+                                retain_top_candidate(
+                                    heap,
+                                    VectorCandidate {
+                                        rowid,
+                                        similarity: sim,
+                                    },
+                                    retrieval_limit,
+                                );
+                            }
+                        }
+                        Ok((
+                            heaps,
+                            valid_rows,
+                            mismatched_rows,
+                            filtered_kinds,
+                            has_code,
+                            has_general,
+                        ))
+                    })
+                })
+                .await?;
+            (
+                heaps,
+                HashMap::<i64, f32>::new(),
+                valid_count,
+                mismatched,
+                None,
+                kinds_map,
+                has_code,
+                has_general,
+            )
+        };
+
+        if valid_rows == 0 && mismatched_rows > 0 {
+            return Err(MempalaceError::Embedding(format!(
+                "all {mismatched_rows} stored embedding(s) have mismatched dimensions (expected {query_dim} dims); run `mempalace-rs remine`"
+            )));
+        }
+        if valid_rows > 0 && mismatched_rows > 0 {
+            self.warn_mismatched_once(mismatched_rows, query_dim);
+        }
+
+        let mut fused_scores = HashMap::<i64, f32>::new();
+        for (view_index, heap) in vector_heaps.into_iter().enumerate() {
+            let mut candidates = heap
+                .into_iter()
+                .map(|Reverse(candidate)| candidate)
+                .collect::<Vec<_>>();
+            if view_index == 0 {
+                known_scores.reserve(candidates.len());
+                for candidate in &candidates {
+                    known_scores.insert(candidate.rowid, candidate.similarity);
+                }
+            }
+            candidates.sort_by(|left, right| right.cmp(left));
+            let weight = query_views[view_index].weight;
+            for (rank, candidate) in candidates.iter().enumerate() {
+                *fused_scores.entry(candidate.rowid).or_default() +=
+                    weight * reciprocal_rank_score(rank, RRF_K);
+            }
+        }
+
+        // Compute view-0 scores for any non-view-0 cache hits in memory without reading blobs.
+        let conn = Arc::clone(&self.conn);
+        let original_query_norm = norm_queries.into_iter().next().unwrap_or_default();
+        let original_query_nonzero = query_is_nonzero.first().copied().unwrap_or(false);
+        let store_warn = self.clone();
+
+        self.run_blocking(move || {
+            let fts_results = with_locked_conn(&conn, |conn| {
+                let eligibility = if let Some((ref cache, wing_id, room_id)) = cache_meta {
+                    FtsEligibility::Cached {
+                        cache,
+                        wing_id,
+                        room_id,
+                        has_code: scan_has_code,
+                        has_general: scan_has_general,
+                    }
+                } else if let Some(ref kinds) = filtered_kinds {
+                    FtsEligibility::FilteredMap {
+                        kinds,
+                        has_code: scan_has_code,
+                        has_general: scan_has_general,
+                    }
+                } else {
+                    FtsEligibility::Sql {
+                        has_code: scan_has_code,
+                        has_general: scan_has_general,
+                    }
+                };
+                fts_ranked_candidates_with_eligibility(
+                    conn,
+                    &query,
+                    retrieval_limit,
+                    eligibility,
+                )
+            })?;
+
+            for ranked_rowids in fts_results {
+                for (rank, rowid) in ranked_rowids.rowids.into_iter().enumerate() {
+                    *fused_scores.entry(rowid).or_default() +=
+                        ranked_rowids.weight * reciprocal_rank_score(rank, RRF_K);
+                }
+            }
+            if fused_scores.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut ordered_rowids = fused_scores.keys().copied().collect::<Vec<_>>();
+            ordered_rowids.sort_unstable();
+
+            // Resolve view-0 similarity for warm-cache hits directly in memory.
+            if let Some((ref cache, _, _)) = cache_meta {
+                for &rowid in &ordered_rowids {
+                    if known_scores.contains_key(&rowid) {
+                        continue;
+                    }
+                    if let Some(index) = cache.lookup_index(rowid)
+                        && let Some(vec) = cache.row_vector(index)
+                    {
+                        let sim = if original_query_nonzero {
+                            dot_product(&original_query_norm, vec).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        known_scores.insert(rowid, sim);
+                    }
+                }
+            }
+
+            let mut rowids_known = Vec::new();
+            let mut rowids_need_blob = Vec::new();
+            for rowid in ordered_rowids {
+                if known_scores.contains_key(&rowid) {
+                    rowids_known.push(rowid);
+                } else {
+                    rowids_need_blob.push(rowid);
+                }
+            }
+
+            let mut hits = Vec::with_capacity(rowids_known.len() + rowids_need_blob.len());
+            let mut fetch_mismatched = 0_usize;
+
+            with_locked_conn(&conn, |conn| {
+                for chunk in rowids_known.chunks(SQL_IN_CHUNK_SIZE) {
+                    let ph = placeholders(chunk.len());
+                    let fetch_sql = format!(
+                        "SELECT rowid, id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
+                         FROM drawers WHERE rowid IN ({ph})"
+                    );
+                    let mut fetch_stmt = conn.prepare(&fetch_sql)?;
+                    let mut fetched_rows = fetch_stmt.query(params_from_iter(
+                        chunk.iter().copied().map(Value::Integer),
+                    ))?;
+                    while let Some(row) = fetched_rows.next()? {
+                        let rowid: i64 = row.get(0)?;
+                        let Some(&score) = known_scores.get(&rowid) else {
+                            continue;
+                        };
+                        let Some(&relevance) = fused_scores.get(&rowid) else {
+                            continue;
+                        };
+                        hits.push(SearchHit {
+                            drawer: row_to_drawer_offset(row, 1)?,
+                            score,
+                            relevance,
+                        });
+                    }
+                }
+
+                for chunk in rowids_need_blob.chunks(SQL_IN_CHUNK_SIZE) {
+                    let ph = placeholders(chunk.len());
+                    let fetch_sql = format!(
+                        "SELECT rowid, id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at, embedding
+                         FROM drawers WHERE rowid IN ({ph})"
+                    );
+                    let mut fetch_stmt = conn.prepare(&fetch_sql)?;
+                    let mut fetched_rows = fetch_stmt.query(params_from_iter(
+                        chunk.iter().copied().map(Value::Integer),
+                    ))?;
+                    while let Some(row) = fetched_rows.next()? {
+                        let rowid: i64 = row.get(0)?;
+                        let blob = blob_ref(row, 11)?;
+                        let Some(score) =
+                            cosine_similarity_blob_opt(&original_query_norm, original_query_nonzero, blob)
+                        else {
+                            fetch_mismatched += 1;
+                            continue;
+                        };
+                        let Some(&relevance) = fused_scores.get(&rowid) else {
+                            continue;
+                        };
+                        hits.push(SearchHit {
+                            drawer: row_to_drawer_offset(row, 1)?,
+                            score,
+                            relevance,
+                        });
+                    }
+                }
+                Ok(())
+            })?;
+
+            if fetch_mismatched > 0 {
+                mismatched_rows += fetch_mismatched;
+                if valid_rows == 0 && hits.is_empty() {
+                    return Err(MempalaceError::Embedding(format!(
+                        "all {mismatched_rows} stored embedding(s) have mismatched dimensions (expected {query_dim} dims); run `mempalace-rs remine`"
+                    )));
+                }
+                store_warn.warn_mismatched_once(mismatched_rows, query_dim);
+            }
+
+            normalize_relevance_scores(&mut hits);
+            rerank_search_hits(&mut hits, &query);
+            hits.retain(|h| {
+                query
+                    .min_score
+                    .is_none_or(|threshold| h.score >= threshold)
+            });
+            hits.truncate(result_limit);
+
+            Ok(hits)
+        })
+        .await
+    }
+
+    async fn status(&self) -> Result<StoreStatus> {
+        self.run_with_conn(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?;
+            Ok(StoreStatus {
+                total_drawers: count as usize,
+            })
+        })
+        .await
+    }
+
+    async fn has_source_file(&self, source_file: &str) -> Result<bool> {
+        let source_file = source_file.to_owned();
+        self.run_with_conn(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM drawers WHERE source_file = ?1",
+                params![source_file],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+        .await
+    }
+
+    async fn source_files(&self) -> Result<HashSet<String>> {
+        self.run_with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT source_file FROM drawers WHERE source_file IS NOT NULL",
+            )?;
+            let files = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<HashSet<String>, _>>()?;
+            Ok(files)
+        })
+        .await
+    }
+
+    async fn room_counts(&self) -> Result<Vec<RoomStatus>> {
+        self.run_with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT wing, room, COUNT(*) as cnt FROM drawers GROUP BY wing, room ORDER BY wing, room",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(RoomStatus {
+                        wing: row.get(0)?,
+                        room: row.get(1)?,
+                        total_drawers: row.get::<_, i64>(2)? as usize,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn room_graph_summaries(&self) -> Result<Vec<RoomGraphSummary>> {
+        self.run_with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT room, wing, COUNT(*), MAX(substr(filed_at, 1, 10))
+                 FROM drawers
+                 WHERE room != '' AND room != 'general'
+                 GROUP BY room, wing
+                 ORDER BY room, wing",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(RoomGraphSummary {
+                        room: row.get(0)?,
+                        wing: row.get(1)?,
+                        count: row.get::<_, i64>(2)?.max(0) as usize,
+                        latest_date: row.get(3)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn diary_drawers(&self, wing: &str, limit: usize) -> Result<(Vec<Drawer>, usize)> {
+        let wing = wing.to_owned();
+        self.run_with_conn(move |conn| {
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM drawers WHERE wing = ?1 AND room = 'diary'",
+                params![&wing],
+                |row| row.get(0),
+            )?;
+            if limit == 0 {
+                return Ok((Vec::new(), total.max(0) as usize));
+            }
+            let mut stmt = conn.prepare(
+                "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
+                 FROM drawers
+                 WHERE wing = ?1 AND room = 'diary'
+                 ORDER BY filed_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![&wing, limit as i64], row_to_drawer)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((rows, total.max(0) as usize))
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl AgentSessionStore for SqliteMemoryStore {
+    async fn agent_session_checkpoint(
+        &self,
+        adapter: &str,
+        source_key: &str,
+    ) -> Result<Option<AgentSessionCheckpoint>> {
+        let adapter = adapter.to_owned();
+        let source_key = source_key.to_owned();
+        self.run_with_conn(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT adapter, source_key, source_path, file_size, modified_ns,
+                        byte_offset, fingerprint, parser_version, cursor_json, updated_at
+                 FROM agent_session_sync_state
+                 WHERE adapter = ?1 AND source_key = ?2",
+            )?;
+            match statement.query_row(params![adapter, source_key], |row| {
+                Ok(AgentSessionCheckpoint {
+                    adapter: row.get(0)?,
+                    source_key: row.get(1)?,
+                    source_path: row.get(2)?,
+                    file_size: row.get::<_, i64>(3)?.max(0) as u64,
+                    modified_ns: row.get(4)?,
+                    byte_offset: row.get::<_, i64>(5)?.max(0) as u64,
+                    fingerprint: row.get(6)?,
+                    parser_version: row.get::<_, i64>(7)?.max(0) as u32,
+                    cursor_json: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            }) {
+                Ok(checkpoint) => Ok(Some(checkpoint)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })
+        .await
+    }
+
+    async fn agent_session_root_initialized(&self, adapter: &str, root: &str) -> Result<bool> {
+        let adapter = adapter.to_owned();
+        let root = root.to_owned();
+        self.run_with_conn(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM agent_session_sync_roots
+                 WHERE adapter = ?1 AND root_path = ?2",
+                params![adapter, root],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+        .await
+    }
+
+    async fn mark_agent_session_root_initialized(&self, adapter: &str, root: &str) -> Result<()> {
+        let adapter = adapter.to_owned();
+        let root = root.to_owned();
+        self.run_with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO agent_session_sync_roots(adapter, root_path, initialized_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(adapter, root_path) DO UPDATE SET
+                    initialized_at = excluded.initialized_at",
+                params![adapter, root, chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn commit_agent_session_sync(&self, commit: AgentSessionCommit) -> Result<usize> {
+        self.commit_agent_session_sync_inner(commit, None, 0).await
+    }
+
+    async fn commit_agent_session_sync_fenced(
+        &self,
+        commit: AgentSessionCommit,
+        lease_owner: Option<&str>,
+        now_ms: i64,
+    ) -> Result<usize> {
+        let lease_owner = lease_owner.map(str::to_owned);
+        self.commit_agent_session_sync_inner(commit, lease_owner, now_ms)
+            .await
     }
 
     async fn try_acquire_agent_session_lease(
@@ -1132,7 +2060,8 @@ impl AgentSessionStore for SqliteMemoryStore {
         now_ms: i64,
         expires_at_ms: i64,
     ) -> Result<bool> {
-        self.with_conn(|conn| {
+        let owner = owner.to_owned();
+        self.run_with_conn(move |conn| {
             let changed = conn.execute(
                 "INSERT INTO agent_session_sync_leases(lease_name, owner, expires_at_ms)
                  VALUES ('agent-sessions', ?1, ?2)
@@ -1145,10 +2074,12 @@ impl AgentSessionStore for SqliteMemoryStore {
             )?;
             Ok(changed > 0)
         })
+        .await
     }
 
     async fn renew_agent_session_lease(&self, owner: &str, expires_at_ms: i64) -> Result<bool> {
-        self.with_conn(|conn| {
+        let owner = owner.to_owned();
+        self.run_with_conn(move |conn| {
             let changed = conn.execute(
                 "UPDATE agent_session_sync_leases
                  SET expires_at_ms = ?2
@@ -1157,10 +2088,12 @@ impl AgentSessionStore for SqliteMemoryStore {
             )?;
             Ok(changed > 0)
         })
+        .await
     }
 
     async fn release_agent_session_lease(&self, owner: &str) -> Result<()> {
-        self.with_conn(|conn| {
+        let owner = owner.to_owned();
+        self.run_with_conn(move |conn| {
             conn.execute(
                 "DELETE FROM agent_session_sync_leases
                  WHERE lease_name = 'agent-sessions' AND owner = ?1",
@@ -1168,6 +2101,78 @@ impl AgentSessionStore for SqliteMemoryStore {
             )?;
             Ok(())
         })
+        .await
+    }
+}
+
+fn with_locked_conn<F, T>(conn: &Mutex<Connection>, f: F) -> Result<T>
+where
+    F: FnOnce(&Connection) -> Result<T>,
+{
+    let guard = conn
+        .lock()
+        .map_err(|_| MempalaceError::LockPoisoned("sqlite_connection"))?;
+    f(&guard)
+}
+
+fn ensure_embedding_metadata_for(
+    conn: &Connection,
+    embedding_model: &str,
+    initialize: bool,
+) -> Result<()> {
+    let stored = stored_embedding_model(conn)?;
+    match stored {
+        Some(stored) if stored != embedding_model => {
+            return Err(MempalaceError::Embedding(format!(
+                "store embeddings use model '{stored}', but this process is configured for '{embedding_model}'; reopen with --model {stored} or run a full `mempalace-rs --model {embedding_model} remine`"
+            )));
+        }
+        Some(_) => {}
+        None if initialize => {
+            conn.execute(
+                "INSERT INTO store_metadata(key, value) VALUES (?1, ?2)",
+                params![EMBEDDING_MODEL_KEY, embedding_model],
+            )?;
+        }
+        None => {}
+    }
+
+    let stored_representation = stored_embedding_representation(conn)?;
+    match stored_representation.as_deref() {
+        Some(CURRENT_EMBEDDING_REPRESENTATION) => Ok(()),
+        Some(stored) => Err(MempalaceError::Embedding(format!(
+            "store embeddings use representation '{stored}', but this version requires '{CURRENT_EMBEDDING_REPRESENTATION}'; run a full `mempalace-rs remine`"
+        ))),
+        None if initialize => {
+            let drawer_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?;
+            if drawer_count > 0 {
+                return Err(MempalaceError::Embedding(
+                    "store embeddings use the legacy raw-content representation; run a full `mempalace-rs remine` before adding drawers"
+                        .to_owned(),
+                ));
+            }
+            conn.execute(
+                "INSERT INTO store_metadata(key, value) VALUES (?1, ?2)",
+                params![
+                    EMBEDDING_REPRESENTATION_KEY,
+                    CURRENT_EMBEDDING_REPRESENTATION
+                ],
+            )?;
+            Ok(())
+        }
+        None => {
+            let drawer_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?;
+            if drawer_count == 0 {
+                Ok(())
+            } else {
+                Err(MempalaceError::Embedding(
+                    "store embeddings use the legacy raw-content representation; run a full `mempalace-rs remine`"
+                        .to_owned(),
+                ))
+            }
+        }
     }
 }
 
@@ -1195,6 +2200,39 @@ impl EmbeddingBackend {
         }
     }
 
+    fn probe_dim(&self) -> Result<usize> {
+        match self {
+            Self::Model2Vec {
+                repo_or_path,
+                inner,
+                dimension,
+            } => {
+                let mut guard = inner
+                    .lock()
+                    .map_err(|_| MempalaceError::LockPoisoned("model2vec"))?;
+                if guard.is_none() {
+                    *guard = Some(
+                        StaticModel::from_pretrained(repo_or_path, None, None, None)
+                            .map_err(|err| MempalaceError::Embedding(err.to_string()))?,
+                    );
+                }
+                let Some(model) = guard.as_ref() else {
+                    return Err(MempalaceError::Embedding(
+                        "failed to initialize embedding model".to_owned(),
+                    ));
+                };
+                let probe = model.encode(&["dimension probe".to_owned()]);
+                let dim = probe.first().map_or(0, Vec::len);
+                if dim > 0 {
+                    dimension.store(dim, AtomicOrdering::Relaxed);
+                }
+                Ok(dim)
+            }
+            #[cfg(test)]
+            Self::Deterministic { dim } => Ok(*dim),
+        }
+    }
+
     fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::Model2Vec {
@@ -1211,7 +2249,11 @@ impl EmbeddingBackend {
                             .map_err(|err| MempalaceError::Embedding(err.to_string()))?,
                     );
                 }
-                let model = guard.as_ref().expect("model initialized above");
+                let Some(model) = guard.as_ref() else {
+                    return Err(MempalaceError::Embedding(
+                        "failed to initialize embedding model".to_owned(),
+                    ));
+                };
                 let embeddings = model.encode(texts);
                 if let Some(first) = embeddings.first() {
                     dimension.store(first.len(), AtomicOrdering::Relaxed);
@@ -1284,31 +2326,301 @@ fn retain_top_candidate(
     }
 }
 
-fn cosine_similarity_blob(query: &[f32], blob: &[u8]) -> Result<f32> {
-    let expected_bytes = query.len().saturating_mul(std::mem::size_of::<f32>());
+#[inline]
+fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let (a_chunks, a_rem) = a.as_chunks::<4>();
+    let (b_chunks, b_rem) = b.as_chunks::<4>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        s0 += ac[0] * bc[0];
+        s1 += ac[1] * bc[1];
+        s2 += ac[2] * bc[2];
+        s3 += ac[3] * bc[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&av, &bv) in a_rem.iter().zip(b_rem) {
+        sum += av * bv;
+    }
+    sum
+}
+
+/// Computes `stored_norm` once and dot products against all active pre-normalized query views
+/// in a single pass over `blob`.
+fn score_blob_multiview(
+    blob: &[u8],
+    norm_queries: &[Vec<f32>],
+    active_mask: &[bool],
+    out_scores: &mut [f32],
+) {
+    let view_count = norm_queries.len();
+    let expected_dim = blob.len() / std::mem::size_of::<f32>();
+    if blob.len() != expected_dim * std::mem::size_of::<f32>()
+        || norm_queries.iter().any(|q| q.len() != expected_dim)
+    {
+        out_scores.fill(0.0);
+        return;
+    }
+
+    if view_count <= 4 {
+        let mut active_indices = [0_usize; 4];
+        let mut active_count = 0_usize;
+        for (idx, &is_active) in active_mask.iter().enumerate() {
+            if is_active {
+                active_indices[active_count] = idx;
+                active_count += 1;
+            }
+        }
+        let active_slice = &active_indices[..active_count];
+        let mut dots = [0.0_f32; 4];
+        let mut norm_sq0 = 0.0_f32;
+        let mut norm_sq1 = 0.0_f32;
+        let mut norm_sq2 = 0.0_f32;
+        let mut norm_sq3 = 0.0_f32;
+
+        let mut i = 0_usize;
+        let (byte_chunks, byte_rem) = blob.as_chunks::<16>();
+        for chunk in byte_chunks {
+            let v0 = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let v1 = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let v2 = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let v3 = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            norm_sq0 += v0 * v0;
+            norm_sq1 += v1 * v1;
+            norm_sq2 += v2 * v2;
+            norm_sq3 += v3 * v3;
+            for (slot, &view_idx) in active_slice.iter().enumerate() {
+                if let Some(q) = norm_queries[view_idx].get(i..i + 4) {
+                    dots[slot] += q[0] * v0 + q[1] * v1 + q[2] * v2 + q[3] * v3;
+                }
+            }
+            i += 4;
+        }
+        let mut norm_sq = (norm_sq0 + norm_sq1) + (norm_sq2 + norm_sq3);
+        let (rem_chunks, _) = byte_rem.as_chunks::<4>();
+        for chunk in rem_chunks {
+            let v = f32::from_le_bytes(*chunk);
+            norm_sq += v * v;
+            for (slot, &view_idx) in active_slice.iter().enumerate() {
+                if let Some(&qv) = norm_queries[view_idx].get(i) {
+                    dots[slot] += qv * v;
+                }
+            }
+            i += 1;
+        }
+
+        out_scores[..view_count].fill(0.0);
+        if norm_sq > 0.0 {
+            let inv_norm = 1.0 / norm_sq.sqrt();
+            if inv_norm.is_finite() {
+                for (slot, &view_idx) in active_slice.iter().enumerate() {
+                    out_scores[view_idx] = (dots[slot] * inv_norm).clamp(-1.0, 1.0);
+                }
+            }
+        }
+        return;
+    }
+
+    out_scores.fill(0.0);
+    let mut norm_sq = 0.0_f32;
+    let (chunks, _) = blob.as_chunks::<4>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let v = f32::from_le_bytes(*chunk);
+        norm_sq += v * v;
+        for (view_idx, query) in norm_queries.iter().enumerate() {
+            if active_mask.get(view_idx).copied().unwrap_or(false)
+                && let Some(&qv) = query.get(i)
+            {
+                out_scores[view_idx] += qv * v;
+            }
+        }
+    }
+    if norm_sq > 0.0 {
+        let inv_norm = 1.0 / norm_sq.sqrt();
+        if inv_norm.is_finite() {
+            for (view_idx, score) in out_scores.iter_mut().enumerate() {
+                if active_mask.get(view_idx).copied().unwrap_or(false) {
+                    *score = (*score * inv_norm).clamp(-1.0, 1.0);
+                }
+            }
+        } else {
+            out_scores.fill(0.0);
+        }
+    } else {
+        out_scores.fill(0.0);
+    }
+}
+
+fn cosine_similarity_blob_opt(
+    norm_query: &[f32],
+    query_is_nonzero: bool,
+    blob: &[u8],
+) -> Option<f32> {
+    let expected_bytes = norm_query.len().saturating_mul(std::mem::size_of::<f32>());
     if blob.len() != expected_bytes {
-        return Err(MempalaceError::Embedding(format!(
-            "stored embedding has {} dimensions, but the configured model produced {}; run a full `mempalace-rs remine`",
-            blob.len() / std::mem::size_of::<f32>(),
-            query.len()
-        )));
+        return None;
+    }
+    if !query_is_nonzero {
+        return Some(0.0);
     }
 
-    let mut dot = 0.0_f32;
-    let mut query_norm = 0.0_f32;
-    let mut stored_norm = 0.0_f32;
-    for (query_value, chunk) in query.iter().zip(blob.chunks_exact(4)) {
-        let stored_value = f32::from_le_bytes(chunk.try_into().expect("four-byte chunk"));
-        dot += query_value * stored_value;
-        query_norm += query_value * query_value;
-        stored_norm += stored_value * stored_value;
+    let mut dot0 = 0.0_f32;
+    let mut dot1 = 0.0_f32;
+    let mut norm_sq0 = 0.0_f32;
+    let mut norm_sq1 = 0.0_f32;
+    let mut i = 0_usize;
+    let (byte_chunks, byte_rem) = blob.as_chunks::<16>();
+    for chunk in byte_chunks {
+        let v0 = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let v1 = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let v2 = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        let v3 = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        norm_sq0 += v0 * v0 + v1 * v1;
+        norm_sq1 += v2 * v2 + v3 * v3;
+        if let Some(q) = norm_query.get(i..i + 4) {
+            dot0 += q[0] * v0 + q[1] * v1;
+            dot1 += q[2] * v2 + q[3] * v3;
+        }
+        i += 4;
+    }
+    let mut dot = dot0 + dot1;
+    let mut norm_sq = norm_sq0 + norm_sq1;
+    let (rem_chunks, _) = byte_rem.as_chunks::<4>();
+    for chunk in rem_chunks {
+        let v = f32::from_le_bytes(*chunk);
+        norm_sq += v * v;
+        if let Some(&qv) = norm_query.get(i) {
+            dot += qv * v;
+        }
+        i += 1;
+    }
+    if norm_sq == 0.0 {
+        return Some(0.0);
+    }
+    let inv_norm = 1.0 / norm_sq.sqrt();
+    if !inv_norm.is_finite() {
+        return Some(0.0);
+    }
+    Some((dot * inv_norm).clamp(-1.0, 1.0))
+}
+
+fn score_cache(
+    cache: &VectorIndexCache,
+    norm_queries: &[Vec<f32>],
+    targets: &[QueryViewTarget],
+    query_is_nonzero: &[bool],
+    wing_id: Option<u32>,
+    room_id: Option<u32>,
+    retrieval_limit: usize,
+) -> (Vec<BinaryHeap<Reverse<VectorCandidate>>>, usize, bool, bool) {
+    let total = cache.rowids.len();
+    let score_slice = |range: std::ops::Range<usize>| {
+        let mut heaps = targets
+            .iter()
+            .map(|_| BinaryHeap::with_capacity(retrieval_limit.saturating_add(1)))
+            .collect::<Vec<BinaryHeap<Reverse<VectorCandidate>>>>();
+        let mut valid_rows = 0_usize;
+        let mut has_code = false;
+        let mut has_general = false;
+        let dim = cache.dim;
+
+        for idx in range {
+            if let Some(wid) = wing_id
+                && cache.wing_ids[idx] != wid
+            {
+                continue;
+            }
+            if let Some(rid) = room_id
+                && cache.room_ids[idx] != rid
+            {
+                continue;
+            }
+            let kind = content_kind_from_u8(cache.kinds[idx]);
+            valid_rows += 1;
+            if kind == ContentKind::Code {
+                has_code = true;
+            } else {
+                has_general = true;
+            }
+            let rowid = cache.rowids[idx];
+            let start = idx * dim;
+            let row_vec = &cache.vectors[start..start + dim];
+
+            for (((norm_query, target), &is_nonzero), heap) in norm_queries
+                .iter()
+                .zip(targets)
+                .zip(query_is_nonzero)
+                .zip(&mut heaps)
+            {
+                if !target.applies_to(kind) {
+                    continue;
+                }
+                let similarity = if is_nonzero {
+                    dot_product(norm_query, row_vec).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                retain_top_candidate(heap, VectorCandidate { rowid, similarity }, retrieval_limit);
+            }
+        }
+        (heaps, valid_rows, has_code, has_general)
+    };
+
+    if total < PARALLEL_CACHE_THRESHOLD {
+        return score_slice(0..total);
     }
 
-    if query_norm == 0.0 || stored_norm == 0.0 {
-        return Ok(0.0);
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min((total / 1024).max(1));
+    if max_threads <= 1 {
+        return score_slice(0..total);
     }
 
-    Ok((dot / (query_norm.sqrt() * stored_norm.sqrt())).clamp(-1.0, 1.0))
+    let chunk_size = total.div_ceil(max_threads);
+    let partials = std::thread::scope(|scope| {
+        let handles = (0..max_threads)
+            .filter_map(|thread_idx| {
+                let start = thread_idx * chunk_size;
+                if start >= total {
+                    return None;
+                }
+                let end = (start + chunk_size).min(total);
+                Some(scope.spawn(move || score_slice(start..end)))
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect::<Vec<_>>()
+    });
+
+    if partials.is_empty() {
+        return score_slice(0..total);
+    }
+
+    let mut merged_heaps = targets
+        .iter()
+        .map(|_| BinaryHeap::with_capacity(retrieval_limit.saturating_add(1)))
+        .collect::<Vec<BinaryHeap<Reverse<VectorCandidate>>>>();
+    let mut valid_rows = 0_usize;
+    let mut has_code = false;
+    let mut has_general = false;
+    for (heaps, count, code, general) in partials {
+        valid_rows += count;
+        has_code |= code;
+        has_general |= general;
+        for (merged, partial) in merged_heaps.iter_mut().zip(heaps) {
+            for Reverse(candidate) in partial {
+                retain_top_candidate(merged, candidate, retrieval_limit);
+            }
+        }
+    }
+    (merged_heaps, valid_rows, has_code, has_general)
 }
 
 fn normalize_vector(mut values: Vec<f32>) -> Vec<f32> {
@@ -1319,6 +2631,10 @@ fn normalize_vector(mut values: Vec<f32>) -> Vec<f32> {
         }
     }
     values
+}
+
+fn normalize_vector_slice(values: &[f32]) -> Vec<f32> {
+    normalize_vector(values.to_vec())
 }
 
 // --- Rank scoring ---
@@ -1333,6 +2649,38 @@ fn row_to_drawer(row: &rusqlite::Row<'_>) -> std::result::Result<Drawer, rusqlit
     row_to_drawer_offset(row, 0)
 }
 
+fn blob_ref<'a>(
+    row: &'a rusqlite::Row<'_>,
+    col: usize,
+) -> std::result::Result<&'a [u8], rusqlite::Error> {
+    row.get_ref(col)?.as_blob().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Blob, Box::new(err))
+    })
+}
+
+fn str_ref<'a>(
+    row: &'a rusqlite::Row<'_>,
+    col: usize,
+) -> std::result::Result<&'a str, rusqlite::Error> {
+    row.get_ref(col)?.as_str().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(err))
+    })
+}
+
+fn placeholders(count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let mut s = String::with_capacity(count * 2 - 1);
+    for i in 0..count {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
 fn row_to_drawer_offset(
     row: &rusqlite::Row<'_>,
     offset: usize,
@@ -1342,10 +2690,7 @@ fn row_to_drawer_offset(
         content: row.get(offset + 1)?,
         retrieval_text: row.get(offset + 2)?,
         metadata: DrawerMetadata {
-            content_kind: row
-                .get::<_, String>(offset + 3)?
-                .parse()
-                .unwrap_or(ContentKind::Unknown),
+            content_kind: ContentKind::from_db_str(str_ref(row, offset + 3)?),
             wing: row.get(offset + 4)?,
             room: row.get(offset + 5)?,
             source_file: row.get(offset + 6)?,
@@ -1357,10 +2702,6 @@ fn row_to_drawer_offset(
 }
 
 // --- Utilities ---
-
-fn sql_escape(value: &str) -> String {
-    value.replace('\'', "''")
-}
 
 fn embedding_input(
     content: &str,
@@ -1551,10 +2892,49 @@ struct RankedRowids {
     weight: f32,
 }
 
+enum FtsEligibility<'a> {
+    Cached {
+        cache: &'a VectorIndexCache,
+        wing_id: Option<u32>,
+        room_id: Option<u32>,
+        has_code: bool,
+        has_general: bool,
+    },
+    FilteredMap {
+        kinds: &'a HashMap<i64, ContentKind>,
+        has_code: bool,
+        has_general: bool,
+    },
+    Sql {
+        has_code: bool,
+        has_general: bool,
+    },
+}
+
+#[cfg(test)]
 fn fts_ranked_candidates(
     conn: &Connection,
     query: &SearchQuery,
     limit: usize,
+) -> Result<Vec<RankedRowids>> {
+    let has_code = target_has_candidates(conn, query, QueryViewTarget::Code)?;
+    let has_general = target_has_candidates(conn, query, QueryViewTarget::General)?;
+    fts_ranked_candidates_with_eligibility(
+        conn,
+        query,
+        limit,
+        FtsEligibility::Sql {
+            has_code,
+            has_general,
+        },
+    )
+}
+
+fn fts_ranked_candidates_with_eligibility(
+    conn: &Connection,
+    query: &SearchQuery,
+    limit: usize,
+    eligibility: FtsEligibility<'_>,
 ) -> Result<Vec<RankedRowids>> {
     const METADATA_BATCH_SIZE: usize = 512;
 
@@ -1567,6 +2947,23 @@ fn fts_ranked_candidates(
         return Ok(Vec::new());
     }
 
+    let (has_code_candidates, has_general_candidates) = match &eligibility {
+        FtsEligibility::Cached {
+            has_code,
+            has_general,
+            ..
+        }
+        | FtsEligibility::FilteredMap {
+            has_code,
+            has_general,
+            ..
+        }
+        | FtsEligibility::Sql {
+            has_code,
+            has_general,
+        } => (*has_code, *has_general),
+    };
+
     // Keep FTS5's optimized rank traversal independent from the metadata
     // lookup. Joining before ordering makes broad prefix queries pathological,
     // while truncating before filtering can hide every result from a small
@@ -1578,8 +2975,6 @@ fn fts_ranked_candidates(
          WHERE drawers_fts MATCH ?1
          ORDER BY rank",
     )?;
-    let has_code_candidates = target_has_candidates(conn, query, QueryViewTarget::Code)?;
-    let has_general_candidates = target_has_candidates(conn, query, QueryViewTarget::General)?;
     let mut ranked_views = Vec::new();
     for view in fts_query_views(&query.query) {
         let target_exists = match view.target {
@@ -1594,17 +2989,61 @@ fn fts_ranked_candidates(
         let mut rowids = Vec::with_capacity(limit);
         let mut pending = Vec::with_capacity(METADATA_BATCH_SIZE);
         while let Some(row) = rows.next()? {
-            pending.push(row.get::<_, i64>(0)?);
-            if pending.len() < METADATA_BATCH_SIZE {
-                continue;
-            }
-            append_eligible_fts_rowids(conn, query, view.target, &pending, limit, &mut rowids)?;
-            pending.clear();
-            if rowids.len() == limit {
-                break;
+            let rowid: i64 = row.get(0)?;
+            match &eligibility {
+                FtsEligibility::Cached {
+                    cache,
+                    wing_id,
+                    room_id,
+                    ..
+                } => {
+                    if let Some(idx) = cache.lookup_index(rowid)
+                        && wing_id.is_none_or(|wid| cache.wing_ids[idx] == wid)
+                        && room_id.is_none_or(|rid| cache.room_ids[idx] == rid)
+                        && view
+                            .target
+                            .applies_to(content_kind_from_u8(cache.kinds[idx]))
+                    {
+                        rowids.push(rowid);
+                        if rowids.len() == limit {
+                            break;
+                        }
+                    }
+                }
+                FtsEligibility::FilteredMap { kinds, .. } => {
+                    if let Some(&kind) = kinds.get(&rowid)
+                        && view.target.applies_to(kind)
+                    {
+                        rowids.push(rowid);
+                        if rowids.len() == limit {
+                            break;
+                        }
+                    }
+                }
+                FtsEligibility::Sql { .. } => {
+                    pending.push(rowid);
+                    if pending.len() < METADATA_BATCH_SIZE {
+                        continue;
+                    }
+                    append_eligible_fts_rowids(
+                        conn,
+                        query,
+                        view.target,
+                        &pending,
+                        limit,
+                        &mut rowids,
+                    )?;
+                    pending.clear();
+                    if rowids.len() == limit {
+                        break;
+                    }
+                }
             }
         }
-        if rowids.len() < limit && !pending.is_empty() {
+        if matches!(eligibility, FtsEligibility::Sql { .. })
+            && rowids.len() < limit
+            && !pending.is_empty()
+        {
             append_eligible_fts_rowids(conn, query, view.target, &pending, limit, &mut rowids)?;
         }
         ranked_views.push(RankedRowids {
@@ -1615,6 +3054,7 @@ fn fts_ranked_candidates(
     Ok(ranked_views)
 }
 
+#[cfg(test)]
 fn target_has_candidates(
     conn: &Connection,
     query: &SearchQuery,
@@ -1625,13 +3065,16 @@ fn target_has_candidates(
         QueryViewTarget::Code => "content_kind = 'code'",
         QueryViewTarget::General => "content_kind != 'code'",
     };
-    let metadata_filter = SqliteMemoryStore::search_condition_for(query, "")
-        .map(|condition| format!("{condition} AND "))
-        .unwrap_or_default();
+    let (filter_cond, filter_params) = SqliteMemoryStore::search_filter_parts(query, "");
+    let metadata_filter = if filter_cond.is_empty() {
+        String::new()
+    } else {
+        format!("{filter_cond} AND ")
+    };
     let sql = format!(
         "SELECT EXISTS(SELECT 1 FROM drawers WHERE {metadata_filter}{kind_condition} LIMIT 1)"
     );
-    Ok(conn.query_row(&sql, [], |row| row.get(0))?)
+    Ok(conn.query_row(&sql, params_from_iter(filter_params), |row| row.get(0))?)
 }
 
 fn append_eligible_fts_rowids(
@@ -1642,31 +3085,38 @@ fn append_eligible_fts_rowids(
     limit: usize,
     output: &mut Vec<i64>,
 ) -> Result<()> {
-    let rowid_list = ranked_batch
-        .iter()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let metadata_filter = SqliteMemoryStore::search_condition_for(query, "")
-        .map(|condition| format!(" AND {condition}"))
-        .unwrap_or_default();
-    let sql = format!(
-        "SELECT rowid, content_kind FROM drawers WHERE rowid IN ({rowid_list}){metadata_filter}"
-    );
-    let mut statement = conn.prepare(&sql)?;
-    let metadata = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let eligible = metadata
-        .into_iter()
-        .filter_map(|(rowid, kind)| {
-            target
-                .applies_to(kind.parse().unwrap_or(ContentKind::Unknown))
-                .then_some(rowid)
-        })
-        .collect::<HashSet<_>>();
+    let (filter_cond, filter_params) = SqliteMemoryStore::search_filter_parts(query, "");
+    let metadata_filter = if filter_cond.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {filter_cond}")
+    };
+    let mut eligible = HashSet::new();
+
+    for chunk in ranked_batch.chunks(SQL_IN_CHUNK_SIZE) {
+        let ph = placeholders(chunk.len());
+        let sql = format!(
+            "SELECT rowid, content_kind FROM drawers WHERE rowid IN ({ph}){metadata_filter}"
+        );
+        let mut bind = Vec::with_capacity(chunk.len() + filter_params.len());
+        bind.extend(chunk.iter().copied().map(Value::Integer));
+        bind.extend(filter_params.iter().cloned());
+
+        let mut statement = conn.prepare(&sql)?;
+        let metadata = statement
+            .query_map(params_from_iter(bind), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    ContentKind::from_db_str(str_ref(row, 1)?),
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (rowid, kind) in metadata {
+            if target.applies_to(kind) {
+                eligible.insert(rowid);
+            }
+        }
+    }
 
     for rowid in ranked_batch {
         if eligible.contains(rowid) {
@@ -1793,32 +3243,75 @@ fn synonym_canonical(token: &str) -> Option<&'static str> {
 
 // --- Reranking ---
 
+struct RerankContext {
+    code_tokens: Vec<String>,
+    variants: Vec<String>,
+    variant_is_compound: Vec<bool>,
+    core_tokens: Vec<String>,
+    core_bigrams: Vec<(String, String)>,
+    preference_intent: bool,
+    temporal_target: Option<NaiveDate>,
+}
+
+impl RerankContext {
+    fn new(query: &SearchQuery) -> Self {
+        let query_tokens = identifier_tokens(&query.query);
+        let mut code_tokens = query_tokens.clone();
+        let concepts = if code_tokens.len() >= 2 {
+            semantic_concept_tokens(&code_tokens)
+        } else {
+            Vec::new()
+        };
+        for concept in &concepts {
+            if !code_tokens.contains(concept) {
+                code_tokens.push(concept.clone());
+            }
+        }
+        let mut variants = identifier_variants(&query_tokens);
+        for variant in identifier_variants(&concepts) {
+            if !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+        let variant_is_compound = variants
+            .iter()
+            .map(|variant| {
+                variant.len() >= 6 && !variant.chars().any(|ch| matches!(ch, ' ' | '_' | '-'))
+            })
+            .collect();
+        let core_tokens = general_query_tokens(&query_tokens);
+        let core_bigrams = core_tokens
+            .windows(2)
+            .map(|pair| {
+                (
+                    format!("{} {}", pair[0], pair[1]),
+                    format!("{}-{}", pair[0], pair[1]),
+                )
+            })
+            .collect();
+        let preference_intent = has_preference_intent(&query_tokens);
+        let temporal_target = temporal_target_date(&query.query, query.as_of.as_deref());
+
+        Self {
+            code_tokens,
+            variants,
+            variant_is_compound,
+            core_tokens,
+            core_bigrams,
+            preference_intent,
+            temporal_target,
+        }
+    }
+}
+
 fn rerank_search_hits(hits: &mut [SearchHit], query: &SearchQuery) {
-    let query_tokens = identifier_tokens(&query.query);
-    let mut code_tokens = query_tokens.clone();
-    let concepts = if code_tokens.len() >= 2 {
-        semantic_concept_tokens(&code_tokens)
-    } else {
-        Vec::new()
-    };
-    for concept in &concepts {
-        if !code_tokens.contains(concept) {
-            code_tokens.push(concept.clone());
-        }
-    }
-    let mut variants = identifier_variants(&query_tokens);
-    for variant in identifier_variants(&concepts) {
-        if !variants.contains(&variant) {
-            variants.push(variant);
-        }
-    }
-    let temporal_target = temporal_target_date(&query.query, query.as_of.as_deref());
+    let context = RerankContext::new(query);
 
     for hit in hits.iter_mut() {
         hit.relevance = if hit.drawer.metadata.content_kind == ContentKind::Code {
-            boosted_code_score(hit, &code_tokens, &variants)
+            boosted_code_score(hit, &context)
         } else {
-            boosted_general_score(hit, &query_tokens, temporal_target)
+            boosted_general_score(hit, &context)
         };
     }
     normalize_relevance_scores(hits);
@@ -1849,7 +3342,7 @@ fn normalize_relevance_scores(hits: &mut [SearchHit]) {
     }
 }
 
-fn boosted_code_score(hit: &SearchHit, tokens: &[String], variants: &[String]) -> f32 {
+fn boosted_code_score(hit: &SearchHit, context: &RerankContext) -> f32 {
     let mut score = hit.relevance;
     let content = hit.drawer.content.to_ascii_lowercase();
     let source_file = hit
@@ -1864,20 +3357,33 @@ fn boosted_code_score(hit: &SearchHit, tokens: &[String], variants: &[String]) -
         .next()
         .unwrap_or(source_file.as_str());
 
-    if variants.iter().any(|variant| file_name.contains(variant)) {
+    if context
+        .variants
+        .iter()
+        .any(|variant| file_name.contains(variant))
+    {
         score += 0.9;
-    } else if variants.iter().any(|variant| source_file.contains(variant)) {
+    } else if context
+        .variants
+        .iter()
+        .any(|variant| source_file.contains(variant))
+    {
         score += 0.6;
     }
 
-    if variants.iter().any(|variant| content.contains(variant)) {
+    if context
+        .variants
+        .iter()
+        .any(|variant| content.contains(variant))
+    {
         score += 0.45;
     }
-    if variants.iter().any(|variant| {
-        !variant.chars().any(|ch| matches!(ch, ' ' | '_' | '-'))
-            && variant.len() >= 6
-            && content.contains(variant)
-    }) {
+    if context
+        .variants
+        .iter()
+        .zip(&context.variant_is_compound)
+        .any(|(variant, &is_compound)| is_compound && content.contains(variant))
+    {
         score += 0.2;
     }
 
@@ -1887,19 +3393,21 @@ fn boosted_code_score(hit: &SearchHit, tokens: &[String], variants: &[String]) -
     let path_tokens = identifier_tokens(&source_file)
         .into_iter()
         .collect::<HashSet<_>>();
-    let content_matches = tokens
+    let content_matches = context
+        .code_tokens
         .iter()
         .filter(|token| content_tokens.contains(*token))
         .count();
-    let path_matches = tokens
+    let path_matches = context
+        .code_tokens
         .iter()
         .filter(|token| path_tokens.contains(*token))
         .count();
-    if !tokens.is_empty() {
+    if !context.code_tokens.is_empty() {
         score += 0.04 * content_matches.min(6) as f32;
         score += 0.05 * path_matches.min(4) as f32;
         if content_matches >= 2 {
-            score += 0.1 * (content_matches as f32 / tokens.len() as f32);
+            score += 0.1 * (content_matches as f32 / context.code_tokens.len() as f32);
         }
     }
 
@@ -1914,11 +3422,7 @@ fn boosted_code_score(hit: &SearchHit, tokens: &[String], variants: &[String]) -
     score
 }
 
-fn boosted_general_score(
-    hit: &SearchHit,
-    query_tokens: &[String],
-    temporal_target: Option<NaiveDate>,
-) -> f32 {
+fn boosted_general_score(hit: &SearchHit, context: &RerankContext) -> f32 {
     let mut score = hit.relevance;
     let body = hit
         .drawer
@@ -1927,23 +3431,23 @@ fn boosted_general_score(
         .unwrap_or(&hit.drawer.content);
     let body_lower = body.to_ascii_lowercase();
     let body_tokens = identifier_tokens(body).into_iter().collect::<HashSet<_>>();
-    let core_tokens = general_query_tokens(query_tokens);
-    let overlap = core_tokens
+    let overlap = context
+        .core_tokens
         .iter()
         .filter(|token| body_tokens.contains(*token))
         .count();
 
-    if !core_tokens.is_empty() {
+    if !context.core_tokens.is_empty() {
         score += 0.035 * overlap.min(8) as f32;
         if overlap >= 2 {
-            score += 0.12 * (overlap as f32 / core_tokens.len() as f32).min(1.0);
+            score += 0.12 * (overlap as f32 / context.core_tokens.len() as f32).min(1.0);
         }
     }
 
-    let phrase_match = core_tokens.windows(2).any(|pair| {
-        body_lower.contains(&format!("{} {}", pair[0], pair[1]))
-            || body_lower.contains(&format!("{}-{}", pair[0], pair[1]))
-    });
+    let phrase_match = context
+        .core_bigrams
+        .iter()
+        .any(|(space, hyphen)| body_lower.contains(space) || body_lower.contains(hyphen));
     if phrase_match {
         score += 0.08;
     }
@@ -1959,20 +3463,22 @@ fn boosted_general_score(
         let source_tokens = identifier_tokens(&source)
             .into_iter()
             .collect::<HashSet<_>>();
-        let source_overlap = core_tokens
+        let source_overlap = context
+            .core_tokens
             .iter()
             .filter(|token| source_tokens.contains(*token))
             .count();
         score += 0.04 * source_overlap.min(3) as f32;
     }
 
-    if preference_intent(query_tokens) && overlap > 0 && contains_preference_span(&body_lower) {
+    if context.preference_intent && overlap > 0 && contains_preference_span(&body_lower) {
         score += 0.18;
     }
 
-    if let (Some(target), Some(filed_at)) =
-        (temporal_target, hit.drawer.metadata.filed_at.as_deref())
-        && let Some(candidate_date) = parse_memory_date(filed_at)
+    if let (Some(target), Some(filed_at)) = (
+        context.temporal_target,
+        hit.drawer.metadata.filed_at.as_deref(),
+    ) && let Some(candidate_date) = parse_memory_date(filed_at)
     {
         let distance = (candidate_date - target).num_days().unsigned_abs();
         score += match distance {
@@ -2083,7 +3589,7 @@ fn parse_weekday(value: &str) -> Option<Weekday> {
     }
 }
 
-fn preference_intent(tokens: &[String]) -> bool {
+fn has_preference_intent(tokens: &[String]) -> bool {
     tokens.iter().any(|token| {
         matches!(
             token.as_str(),
@@ -2824,6 +4330,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commit_agent_session_sync_fenced_rejects_expired_and_stolen_leases() {
+        let tmp = tempdir().unwrap();
+        let store = SqliteMemoryStore::new_for_tests(tmp.path());
+        assert!(
+            store
+                .try_acquire_agent_session_lease("owner-a", 1_000, 2_000)
+                .await
+                .unwrap()
+        );
+
+        let make_commit = |id: &str| AgentSessionCommit {
+            checkpoint: AgentSessionCheckpoint {
+                adapter: "codex".to_owned(),
+                source_key: "fenced-session".to_owned(),
+                source_path: "/tmp/fenced.jsonl".to_owned(),
+                file_size: 100,
+                modified_ns: 200,
+                byte_offset: 100,
+                fingerprint: "abc".to_owned(),
+                parser_version: 1,
+                cursor_json: "{}".to_owned(),
+                updated_at: "2026-07-15T00:00:00Z".to_owned(),
+            },
+            drawers: vec![Drawer {
+                id: id.to_owned(),
+                content: "user: hi\nassistant: fenced".to_owned(),
+                retrieval_text: None,
+                metadata: DrawerMetadata {
+                    content_kind: ContentKind::Conversation,
+                    wing: "codex-sessions".to_owned(),
+                    room: "test".to_owned(),
+                    source_file: Some("/tmp/fenced.jsonl".to_owned()),
+                    chunk_index: 0,
+                    added_by: "codex".to_owned(),
+                    filed_at: Some("2026-07-15T00:00:00Z".to_owned()),
+                },
+            }],
+            replace_source: true,
+        };
+
+        // Expired lease must be rejected without mutating drawers or checkpoints.
+        let expired = store
+            .commit_agent_session_sync_fenced(make_commit("d_expired"), Some("owner-a"), 2_001)
+            .await;
+        assert!(expired.is_err());
+        assert!(
+            store
+                .list_drawers(Some("codex-sessions"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .agent_session_checkpoint("codex", "fenced-session")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Peer acquires expired lease; stale owner must still be rejected.
+        assert!(
+            store
+                .try_acquire_agent_session_lease("owner-b", 2_001, 5_000)
+                .await
+                .unwrap()
+        );
+        let stolen = store
+            .commit_agent_session_sync_fenced(make_commit("d_stale"), Some("owner-a"), 2_500)
+            .await;
+        assert!(stolen.is_err());
+        assert!(
+            store
+                .list_drawers(Some("codex-sessions"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Current valid owner succeeds.
+        let written = store
+            .commit_agent_session_sync_fenced(make_commit("d_valid"), Some("owner-b"), 2_500)
+            .await
+            .unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(
+            store
+                .list_drawers(Some("codex-sessions"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn agent_session_root_initialization_is_scoped_by_adapter_and_path() {
         let tmp = tempdir().unwrap();
         let store = SqliteMemoryStore::new_for_tests(tmp.path());
@@ -3436,5 +5038,430 @@ mod tests {
 
         rerank_search_hits(&mut hits, &query);
         assert_eq!(hits[0].drawer.id, "code");
+    }
+
+    #[tokio::test]
+    async fn mixed_dimension_search_health_and_surgical_remine() {
+        let tmp = tempdir().unwrap();
+        let store = SqliteMemoryStore::new_for_tests(tmp.path());
+        store
+            .add_drawers(vec![
+                drawer(
+                    "valid_target",
+                    "quantum lattice encryption protocol",
+                    "crypto",
+                    "specs",
+                ),
+                drawer("valid_other", "baking sourdough bread", "kitchen", "notes"),
+            ])
+            .await
+            .unwrap();
+
+        // Inject a mismatched-dimension drawer (256 dims instead of 512).
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO drawers (id, content, content_kind, wing, room, added_by, embedding)
+                     VALUES ('wrong_dim', 'quantum lattice outdated vector', 'code', 'crypto', 'specs', 'test', ?1)",
+                    params![super::vector_to_blob(&vec![0.1_f32; 256])],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let health = store.health().await.unwrap();
+        assert_eq!(health.embedding_dim, Some(512));
+        assert_eq!(health.mismatched_embedding_rows, 1);
+
+        // Search must survive and return the valid match without panicking.
+        let results = store
+            .search(SearchQuery::new("quantum lattice encryption"))
+            .await
+            .unwrap();
+        assert!(!results.is_empty());
+        assert_eq!(results[0].drawer.id, "valid_target");
+        assert!(results.iter().all(|h| h.drawer.id != "wrong_dim"));
+
+        // Surgical remine fixes only the mismatched row.
+        assert_eq!(store.remine_mismatched(None).await.unwrap(), 1);
+        let health_after = store.health().await.unwrap();
+        assert_eq!(health_after.mismatched_embedding_rows, 0);
+
+        // Now searching finds both drawers with no error.
+        let results_after = store
+            .search(SearchQuery::new("quantum lattice"))
+            .await
+            .unwrap();
+        assert!(results_after.iter().any(|h| h.drawer.id == "wrong_dim"));
+    }
+
+    #[tokio::test]
+    async fn all_mismatched_embeddings_return_error() {
+        let tmp = tempdir().unwrap();
+        let store = SqliteMemoryStore::new_for_tests(tmp.path());
+        store
+            .add_drawer(drawer(
+                "only_drawer",
+                "distributed consensus protocol",
+                "sys",
+                "notes",
+            ))
+            .await
+            .unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE drawers SET embedding = ?1",
+                    params![super::vector_to_blob(&vec![0.1_f32; 128])],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let err = store
+            .search(SearchQuery::new("distributed consensus"))
+            .await
+            .expect_err("all mismatched embeddings must fail");
+        assert!(err.to_string().contains("remine"));
+    }
+
+    #[tokio::test]
+    async fn health_detects_majority_mismatch_when_dimension_unknown() {
+        let tmp = tempdir().unwrap();
+        let missing_model = tmp.path().join("missing-model");
+        let conn = rusqlite::Connection::open(tmp.path().join("store.sqlite3")).unwrap();
+        conn.execute_batch(super::SCHEMA_DDL).unwrap();
+        for i in 0..3 {
+            conn.execute(
+                "INSERT INTO drawers (id, content, wing, room, added_by, embedding)
+                 VALUES (?1, 'ok', 'w', 'r', 't', ?2)",
+                params![format!("ok_{i}"), super::vector_to_blob(&vec![0.0_f32; 64])],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO drawers (id, content, wing, room, added_by, embedding)
+             VALUES ('bad_0', 'bad', 'w', 'r', 't', ?1)",
+            params![super::vector_to_blob(&[0.0_f32; 32])],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = SqliteMemoryStore::new(
+            tmp.path(),
+            tmp.path().join("models"),
+            Some(missing_model.to_str().unwrap()),
+        )
+        .unwrap();
+        // Force unknown embedding dimension to exercise the majority fallback.
+        if let super::EmbeddingBackend::Model2Vec { dimension, .. } = store.embedder.as_ref() {
+            dimension.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        let health = store.health().await.unwrap();
+        assert_eq!(health.embedding_dim, None);
+        assert_eq!(health.mismatched_embedding_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_remine_all_calls_do_not_collide() {
+        let tmp = tempdir().unwrap();
+        let store = SqliteMemoryStore::new_for_tests(tmp.path());
+        let batch = (0..100)
+            .map(|i| {
+                drawer(
+                    &format!("d_{i}"),
+                    &format!("concurrent remine payload item {i}"),
+                    "perf",
+                    "batch",
+                )
+            })
+            .collect::<Vec<_>>();
+        store.add_drawers(batch).await.unwrap();
+
+        let store_a = store.clone();
+        let store_b = store.clone();
+        let (res_a, res_b) = tokio::join!(
+            tokio::spawn(async move { store_a.remine_all(None).await }),
+            tokio::spawn(async move { store_b.remine_all(None).await }),
+        );
+        assert_eq!(res_a.unwrap().unwrap(), 100);
+        assert_eq!(res_b.unwrap().unwrap(), 100);
+    }
+
+    #[tokio::test]
+    async fn warm_vector_cache_coherence_across_local_and_external_writes() {
+        let tmp = tempdir().unwrap();
+        let store_a = SqliteMemoryStore::new_for_tests(tmp.path()).with_vector_cache(true);
+        let store_b = SqliteMemoryStore::new_for_tests(tmp.path());
+
+        store_a
+            .add_drawer(drawer("initial", "alpha rocket engine", "aero", "prop"))
+            .await
+            .unwrap();
+        let hits = store_a
+            .search(SearchQuery::new("alpha rocket"))
+            .await
+            .unwrap();
+        assert_eq!(hits[0].drawer.id, "initial");
+        let h1 = store_a.health().await.unwrap();
+        assert!(h1.vector_cache_enabled);
+        assert_eq!(h1.vector_cache_rows, 1);
+        {
+            let guard = store_a.vector_cache.read().unwrap();
+            let cache = guard.as_ref().unwrap();
+            assert_eq!(cache.wings.len(), 1);
+            assert_eq!(cache.rooms.len(), 1);
+        }
+
+        // Local write invalidates cache via write_epoch.
+        store_a
+            .add_drawer(drawer("local_new", "beta ion thruster", "aero", "ion"))
+            .await
+            .unwrap();
+        let hits = store_a
+            .search(SearchQuery::new("beta ion thruster"))
+            .await
+            .unwrap();
+        assert_eq!(hits[0].drawer.id, "local_new");
+        assert_eq!(store_a.health().await.unwrap().vector_cache_rows, 2);
+
+        // External connection write invalidates cache via PRAGMA data_version.
+        store_b
+            .add_drawer(drawer("external_new", "gamma warp coil", "sci", "ft"))
+            .await
+            .unwrap();
+        let hits = store_a
+            .search(SearchQuery::new("gamma warp coil"))
+            .await
+            .unwrap();
+        assert_eq!(hits[0].drawer.id, "external_new");
+        assert_eq!(store_a.health().await.unwrap().vector_cache_rows, 3);
+
+        // Missing wing/room filter returns empty immediately without error.
+        let mut missing = SearchQuery::new("gamma warp coil");
+        missing.wing = Some("does_not_exist".to_owned());
+        assert!(store_a.search(missing).await.unwrap().is_empty());
+
+        // Local delete invalidates cache via write_epoch.
+        assert!(store_a.delete_drawer("external_new").await.unwrap());
+        let hits = store_a
+            .search(SearchQuery::new("gamma warp coil"))
+            .await
+            .unwrap();
+        assert!(hits.iter().all(|h| h.drawer.id != "external_new"));
+        assert_eq!(store_a.health().await.unwrap().vector_cache_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn warm_vector_cache_matches_streaming_scan_including_parallel_path() {
+        let tmp = tempdir().unwrap();
+        let streaming =
+            SqliteMemoryStore::new_for_tests_with_dim(tmp.path(), super::DEFAULT_MODEL_REPO, 16)
+                .with_vector_cache(false);
+        let cached =
+            SqliteMemoryStore::new_for_tests_with_dim(tmp.path(), super::DEFAULT_MODEL_REPO, 16)
+                .with_vector_cache(true);
+
+        // Seed >= PARALLEL_CACHE_THRESHOLD rows directly for speed.
+        let total = super::PARALLEL_CACHE_THRESHOLD + 64;
+        streaming
+            .with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                {
+                    let mut stmt = tx.prepare(
+                        "INSERT INTO drawers (id, content, content_kind, wing, room, added_by, embedding)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'test', ?6)",
+                    )?;
+                    for i in 0..total {
+                        let content = if i == 123 {
+                            "hyperion beacon calibration routine".to_owned()
+                        } else if i == 3500 {
+                            "hyperion signal relay architecture".to_owned()
+                        } else {
+                            format!("ordinary archive record number {i}")
+                        };
+                        let kind = if i % 2 == 0 { "code" } else { "documentation" };
+                        let wing = if i % 3 == 0 { "alpha" } else { "beta" };
+                        let room = if i % 5 == 0 { "core" } else { "misc" };
+                        let vec = super::deterministic_embedding(&content, 16);
+                        stmt.execute(params![
+                            format!("row_{i:04}"),
+                            content,
+                            kind,
+                            wing,
+                            room,
+                            super::vector_to_blob(&vec),
+                        ])?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut query = SearchQuery::new("hyperion beacon calibration");
+        query.limit = 10;
+        let s_hits = streaming.search(query.clone()).await.unwrap();
+        let c_hits = cached.search(query.clone()).await.unwrap();
+        assert_eq!(s_hits.len(), c_hits.len());
+        // Distinct target hits must match exactly in rank and score.
+        assert_eq!(s_hits[0].drawer.id, "row_0123");
+        assert_eq!(c_hits[0].drawer.id, "row_0123");
+        assert!((s_hits[0].score - c_hits[0].score).abs() < 1e-5);
+        assert!((s_hits[0].relevance - c_hits[0].relevance).abs() < 1e-5);
+        // Remaining hits may tie within 1 ULP in dim=16 deterministic hashes; verify scores
+        // agree within float tolerance and the same relevance/score envelope holds.
+        for (idx, (s, c)) in s_hits.iter().zip(&c_hits).enumerate() {
+            assert!(
+                (s.score - c.score).abs() < 1e-5,
+                "rank {idx}: score mismatch: {} ({}) vs {} ({})",
+                s.drawer.id,
+                s.score,
+                c.drawer.id,
+                c.score
+            );
+            assert!(
+                (s.relevance - c.relevance).abs() < 1e-2,
+                "rank {idx}: relevance mismatch: {} ({}) vs {} ({})",
+                s.drawer.id,
+                s.relevance,
+                c.drawer.id,
+                c.relevance
+            );
+        }
+
+        query.wing = Some("alpha".to_owned());
+        let s_filtered = streaming.search(query.clone()).await.unwrap();
+        let c_filtered = cached.search(query).await.unwrap();
+        assert_eq!(s_filtered.len(), c_filtered.len());
+        assert_eq!(s_filtered[0].drawer.id, "row_0123");
+        assert_eq!(c_filtered[0].drawer.id, "row_0123");
+        for (idx, (s, c)) in s_filtered.iter().zip(&c_filtered).enumerate() {
+            assert!(
+                (s.score - c.score).abs() < 1e-5,
+                "filtered rank {idx}: score mismatch: {} ({}) vs {} ({})",
+                s.drawer.id,
+                s.score,
+                c.drawer.id,
+                c.score
+            );
+        }
+    }
+
+    #[test]
+    fn multiview_blob_scorer_matches_dot_product_across_dimensions() {
+        for dim in [1, 3, 4, 5, 16, 17, 64, 512] {
+            let raw = (0..dim)
+                .map(|i| ((i * 37 + 13) % 97) as f32 / 97.0 - 0.5)
+                .collect::<Vec<_>>();
+            let blob = super::vector_to_blob(&raw);
+            let norm_doc = super::normalize_vector(raw);
+            let q0 = super::normalize_vector(
+                (0..dim)
+                    .map(|i| ((i * 19 + 5) % 89) as f32 / 89.0 - 0.5)
+                    .collect(),
+            );
+            let q1 = super::normalize_vector(
+                (0..dim)
+                    .map(|i| ((i * 29 + 7) % 83) as f32 / 83.0 - 0.5)
+                    .collect(),
+            );
+            let queries = vec![q0.clone(), q1.clone()];
+            let active = [true, true];
+            let mut out = [0.0_f32; 2];
+            super::score_blob_multiview(&blob, &queries, &active, &mut out);
+
+            let exp0 = super::dot_product(&q0, &norm_doc).clamp(-1.0, 1.0);
+            let exp1 = super::dot_product(&q1, &norm_doc).clamp(-1.0, 1.0);
+            assert!(
+                (out[0] - exp0).abs() < 1e-5,
+                "dim {dim} view 0: {} vs {exp0}",
+                out[0]
+            );
+            assert!(
+                (out[1] - exp1).abs() < 1e-5,
+                "dim {dim} view 1: {} vs {exp1}",
+                out[1]
+            );
+
+            let single = super::cosine_similarity_blob_opt(&q0, true, &blob).unwrap();
+            assert!(
+                (single - exp0).abs() < 1e-5,
+                "dim {dim} single: {single} vs {exp0}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_handles_special_sql_characters_in_filters() {
+        let tmp = tempdir().unwrap();
+        let store = SqliteMemoryStore::new_for_tests(tmp.path());
+        let special_wing = "o'brien's % wing; DROP TABLE drawers;--";
+        let special_room = "room'%;--";
+        store
+            .add_drawers(vec![
+                drawer(
+                    "special",
+                    "special filter needle",
+                    special_wing,
+                    special_room,
+                ),
+                drawer("other", "special filter needle", "normal", "room"),
+            ])
+            .await
+            .unwrap();
+
+        let mut query = SearchQuery::new("special filter needle");
+        query.wing = Some(special_wing.to_owned());
+        query.room = Some(special_room.to_owned());
+        let results = store.search(query).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].drawer.id, "special");
+        assert_eq!(store.status().await.unwrap().total_drawers, 2);
+    }
+
+    #[tokio::test]
+    async fn room_graph_summaries_and_diary_drawers_work() {
+        let tmp = tempdir().unwrap();
+        let store = SqliteMemoryStore::new_for_tests(tmp.path());
+
+        let mut d1 = drawer("d1", "entry 1", "w1", "diary");
+        d1.metadata.filed_at = Some("2026-01-01T10:00:00Z".to_owned());
+        let mut d2 = drawer("d2", "entry 2", "w1", "diary");
+        d2.metadata.filed_at = Some("2026-03-15T12:00:00Z".to_owned());
+        let mut d3 = drawer("d3", "entry 3", "w1", "diary");
+        d3.metadata.filed_at = Some("2026-02-10T08:00:00Z".to_owned());
+        let mut general = drawer("g1", "general note", "w1", "general");
+        general.metadata.filed_at = Some("2026-04-01T00:00:00Z".to_owned());
+        let mut empty = drawer("e1", "empty room", "w1", "");
+        empty.metadata.filed_at = Some("2026-04-01T00:00:00Z".to_owned());
+        let mut w2_notes = drawer("n1", "notes", "w2", "notes");
+        w2_notes.metadata.filed_at = Some("2026-05-09T09:00:00Z".to_owned());
+        store
+            .add_drawers(vec![d1, d2, d3, general, empty, w2_notes])
+            .await
+            .unwrap();
+
+        let summaries = store.room_graph_summaries().await.unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].room, "diary");
+        assert_eq!(summaries[0].wing, "w1");
+        assert_eq!(summaries[0].count, 3);
+        assert_eq!(summaries[0].latest_date.as_deref(), Some("2026-03-15"));
+        assert_eq!(summaries[1].room, "notes");
+        assert_eq!(summaries[1].wing, "w2");
+        assert_eq!(summaries[1].count, 1);
+        assert_eq!(summaries[1].latest_date.as_deref(), Some("2026-05-09"));
+
+        let (top2, total) = store.diary_drawers("w1", 2).await.unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].id, "d2");
+        assert_eq!(top2[1].id, "d3");
+
+        let (zero, total_zero) = store.diary_drawers("w1", 0).await.unwrap();
+        assert_eq!(total_zero, 3);
+        assert!(zero.is_empty());
     }
 }

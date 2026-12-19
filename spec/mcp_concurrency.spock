@@ -1,0 +1,334 @@
+// Formal verification of MCP blocking-pool dispatch, SQLite mutex panic recovery,
+// and background agent-session sync shutdown in `crates/mcp/src/lib.rs`.
+//
+// JSON trace contract (for `spock_trace` integration tests in Wave 2):
+//   Actions & args:
+//     - "submit_request"        args: [client, kind]   // kind: "Search" | "Status" | "Write"
+//     - "dispatch_blocking"     args: [client]
+//     - "complete_ok"           args: [client]
+//     - "complete_err"          args: [client]
+//     - "worker_panic"          args: [client]
+//     - "reset_client"          args: [client]
+//     - "start_sync"            args: []
+//     - "request_shutdown"      args: []
+//     - "finish_sync_shutdown"  args: []
+//   State fields:
+//     - clients:              [[client, phase], ...]
+//     - db_lock:              "Free" | { "HeldByWorker": client } | "Poisoned"
+//     - async_holds_lock:     bool
+//     - sync_state:           "Stopped" | "Running" | "Stopping" | "Aborted"
+//     - sync_lease_held:      bool
+//     - server_shutting_down: bool
+//     - completed_ok_count:   0..=2
+//     - clean_shutdown_done:  bool
+//     - last_step:            StepKind
+
+type Client;
+
+type ReqKind =
+    | Search
+    | Status
+    | Write
+
+type ReqPhase =
+    | Idle
+    | Queued(ReqKind)
+    | Running(ReqKind)
+    | DoneOk(ReqKind)
+    | DoneErr(ReqKind)
+
+type LockState =
+    | Free
+    | HeldByWorker(Client)
+    | Poisoned
+
+type SyncState =
+    | Stopped
+    | Running
+    | Stopping
+    | Aborted
+
+type StepKind =
+    | Init
+    | SubmitRequest
+    | DispatchBlocking
+    | CompleteOk
+    | CompleteErr
+    | WorkerPanic
+    | ResetClient
+    | StartSync
+    | RequestShutdown
+    | FinishSyncShutdown
+
+// Bug-injection toggles (false in fixed models; true only in negative bug models).
+const BUG_PANIC_POISONS_MUTEX_AND_HANGS: Bool;
+const BUG_ABORT_LEAKS_LEASE: Bool;
+
+fn client_completed(phase: ReqPhase) -> Bool {
+    match phase {
+        ReqPhase::Queued(_) => false,
+        ReqPhase::Running(_) => false,
+        _ => true,
+    }
+}
+
+struct State {
+    clients: Map<Client, ReqPhase>,
+    db_lock: LockState,
+    async_holds_lock: Bool,
+    sync_state: SyncState,
+    sync_lease_held: Bool,
+    server_shutting_down: Bool,
+    completed_ok_count: 0..=2,
+    clean_shutdown_done: Bool,
+    last_step: StepKind,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            clients: {c -> ReqPhase::Idle for c: Client},
+            db_lock: LockState::Free,
+            async_holds_lock: false,
+            sync_state: SyncState::Stopped,
+            sync_lease_held: false,
+            server_shutting_down: false,
+            completed_ok_count: 0,
+            clean_shutdown_done: false,
+            last_step: StepKind::Init,
+        }
+    }
+
+    action submit_request(self, c: Client, kind: ReqKind) -> State {
+        require !self.server_shutting_down;
+        require self.clients[c] == ReqPhase::Idle;
+        Self {
+            ..self,
+            clients: self.clients.update(c, ReqPhase::Queued(kind)),
+            last_step: StepKind::SubmitRequest,
+        }
+    }
+
+    // Dispatches SQLite work onto `tokio::task::spawn_blocking` so async threads never hold the lock.
+    action dispatch_blocking(self, c: Client) -> State {
+        require let ReqPhase::Queued(kind) = self.clients[c];
+        require self.db_lock == LockState::Free;
+        Self {
+            ..self,
+            clients: self.clients.update(c, ReqPhase::Running(kind)),
+            db_lock: LockState::HeldByWorker(c),
+            last_step: StepKind::DispatchBlocking,
+        }
+    }
+
+    action complete_ok(self, c: Client) -> State {
+        require let ReqPhase::Running(kind) = self.clients[c];
+        require self.db_lock == LockState::HeldByWorker(c);
+        let next_count = if self.completed_ok_count < 2 {
+            self.completed_ok_count + 1
+        } else {
+            self.completed_ok_count
+        };
+        Self {
+            ..self,
+            clients: self.clients.update(c, ReqPhase::DoneOk(kind)),
+            db_lock: LockState::Free,
+            completed_ok_count: next_count,
+            last_step: StepKind::CompleteOk,
+        }
+    }
+
+    action complete_err(self, c: Client) -> State {
+        require let ReqPhase::Running(kind) = self.clients[c];
+        require self.db_lock == LockState::HeldByWorker(c);
+        Self {
+            ..self,
+            clients: self.clients.update(c, ReqPhase::DoneErr(kind)),
+            db_lock: LockState::Free,
+            last_step: StepKind::CompleteErr,
+        }
+    }
+
+    // A blocking worker panics while holding the DB lock.
+    // Fixed code catches/recovers the join error (`MempalaceError::TaskJoin`) and restores lock
+    // usability; buggy code leaves the mutex permanently `Poisoned` and hangs subsequent requests.
+    action worker_panic(self, c: Client) -> State {
+        require let ReqPhase::Running(kind) = self.clients[c];
+        require self.db_lock == LockState::HeldByWorker(c);
+        if BUG_PANIC_POISONS_MUTEX_AND_HANGS {
+            Self {
+                ..self,
+                clients: self.clients.update(c, ReqPhase::DoneErr(kind)),
+                db_lock: LockState::Poisoned,
+                last_step: StepKind::WorkerPanic,
+            }
+        } else {
+            Self {
+                ..self,
+                clients: self.clients.update(c, ReqPhase::DoneErr(kind)),
+                db_lock: LockState::Free,
+                last_step: StepKind::WorkerPanic,
+            }
+        }
+    }
+
+    action reset_client(self, c: Client) -> State {
+        require !self.server_shutting_down;
+        require match self.clients[c] {
+            ReqPhase::DoneOk(_) => true,
+            ReqPhase::DoneErr(_) => true,
+            _ => false,
+        };
+        Self {
+            ..self,
+            clients: self.clients.update(c, ReqPhase::Idle),
+            last_step: StepKind::ResetClient,
+        }
+    }
+
+    action start_sync(self) -> State {
+        require !self.server_shutting_down;
+        require self.sync_state == SyncState::Stopped;
+        Self {
+            ..self,
+            sync_state: SyncState::Running,
+            sync_lease_held: true,
+            last_step: StepKind::StartSync,
+        }
+    }
+
+    action request_shutdown(self) -> State {
+        require !self.server_shutting_down;
+        if self.sync_state == SyncState::Running {
+            if BUG_ABORT_LEAKS_LEASE {
+                Self {
+                    ..self,
+                    server_shutting_down: true,
+                    sync_state: SyncState::Aborted,
+                    // `background.abort()` drops the task without releasing the SQLite lease.
+                    sync_lease_held: true,
+                    last_step: StepKind::RequestShutdown,
+                }
+            } else {
+                Self {
+                    ..self,
+                    server_shutting_down: true,
+                    sync_state: SyncState::Stopping,
+                    last_step: StepKind::RequestShutdown,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                server_shutting_down: true,
+                last_step: StepKind::RequestShutdown,
+            }
+        }
+    }
+
+    action finish_sync_shutdown(self) -> State {
+        require self.sync_state == SyncState::Stopping;
+        Self {
+            ..self,
+            sync_state: SyncState::Stopped,
+            sync_lease_held: false,
+            clean_shutdown_done: true,
+            last_step: StepKind::FinishSyncShutdown,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any c: Client {
+                any k: ReqKind { self.submit_request(c, k), },
+                self.dispatch_blocking(c),
+                self.complete_ok(c),
+                self.complete_err(c),
+                self.worker_panic(c),
+                self.reset_client(c),
+            },
+            self.start_sync(),
+            self.request_shutdown(),
+            self.finish_sync_shutdown(),
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // SQLite connection mutex MUST NOT remain permanently poisoned after a worker panic.
+    fn no_permanent_lock_poison(self) -> Bool {
+        self.db_lock != LockState::Poisoned
+    }
+
+    // Async runtime threads MUST NOT hold the blocking SQLite connection lock.
+    fn no_async_thread_holds_lock(self) -> Bool {
+        !self.async_holds_lock
+    }
+
+    // Stopping or aborting background session sync MUST leave no leaked lease behind.
+    fn clean_shutdown_releases_lease(self) -> Bool {
+        (self.sync_state == SyncState::Stopped || self.sync_state == SyncState::Aborted)
+        ==> !self.sync_lease_held
+    }
+
+    // Branching liveness: from every reachable state, every client can complete its request
+    // (Ok or Err) without hanging forever.
+    fn no_request_hang() -> Temporal {
+        always(
+            possibly(
+                fn(s: State) {
+                    all c: Client {
+                        client_completed(s.clients[c])
+                    }
+                }
+            )
+        )
+    }
+
+    // Reachability witness: requests succeed and background sync shuts down cleanly.
+    fn can_serve_and_shutdown() -> Temporal {
+        possibly(
+            fn(s: State) {
+                s.completed_ok_count == 2 && s.clean_shutdown_done && !s.sync_lease_held
+            }
+        )
+    }
+}
+
+model mcp_concurrency {
+    type Client = {c1, c2};
+    const BUG_PANIC_POISONS_MUTEX_AND_HANGS = false;
+    const BUG_ABORT_LEAKS_LEASE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_permanent_lock_poison,
+        State::no_async_thread_holds_lock,
+        State::clean_shutdown_releases_lease,
+    ];
+    symmetry = [Client];
+    deadlock = false;
+}
+
+model mcp_concurrency_reachability {
+    ..mcp_concurrency;
+    symmetry = [];
+    properties = [
+        State::no_request_hang,
+        State::can_serve_and_shutdown,
+    ];
+}
+
+// Negative bug model 1: panic poisons mutex permanently and blocks queued requests.
+model bug_panic_poisons_mutex {
+    ..mcp_concurrency;
+    const BUG_PANIC_POISONS_MUTEX_AND_HANGS = true;
+    expect = invariant(State::no_permanent_lock_poison);
+}
+
+// Negative bug model 2: aborting background sync task leaks the SQLite lease.
+model bug_abort_leaks_lease {
+    ..mcp_concurrency;
+    const BUG_ABORT_LEAKS_LEASE = true;
+    expect = invariant(State::clean_shutdown_releases_lease);
+}

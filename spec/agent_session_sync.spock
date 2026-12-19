@@ -1,0 +1,363 @@
+// Formal verification of incremental agent-session synchronization leases,
+// fenced commits, file rewrite/truncation detection, and checkpoint offset bounds in
+// `crates/core/src/agent_sessions.rs`.
+//
+// JSON trace contract (for `spock_trace` integration tests in Wave 2):
+//   Actions & args:
+//     - "tick"           args: []
+//     - "acquire_lease"  args: [worker]
+//     - "renew_lease"    args: [worker]
+//     - "release_lease"  args: [worker]
+//     - "begin_sync"     args: [worker]
+//     - "file_append"    args: []
+//     - "file_rewrite"   args: [new_size]
+//     - "commit"         args: [worker]
+//   State fields:
+//     - clock:             0..=3
+//     - lease:             "None" | { "Held": { owner, expires_at } }
+//     - file:              { size, epoch }
+//     - checkpoint:        { byte_offset, file_size, epoch }
+//     - workers:           [[worker, phase], ...]
+//     - committed_replace: bool
+//     - committed_append:  bool
+//     - last_actor:        null | worker
+//     - last_step:         StepKind
+
+type Worker;
+
+type Clock = 0..=3;
+
+type BytePos = 0..=3;
+
+type Epoch = 0..=2;
+
+type Lease =
+    | None
+    | Held { owner: Worker, expires_at: Clock }
+
+struct FileState {
+    size: BytePos,
+    epoch: Epoch,
+}
+
+struct Checkpoint {
+    byte_offset: BytePos,
+    file_size: BytePos,
+    epoch: Epoch,
+}
+
+type WorkerPhase =
+    | Idle
+    | Syncing { file_epoch: Epoch, base_size: BytePos, parsed_end: BytePos, replace_source: Bool, }
+
+type StepKind =
+    | Init
+    | Tick
+    | AcquireLease
+    | RenewLease
+    | ReleaseLease
+    | BeginSync
+    | FileAppend
+    | FileRewrite
+    | Commit
+
+const MAX_CLOCK: Int = 3;
+const MAX_POS: Int = 3;
+const MAX_EPOCH: Int = 2;
+// Bug-injection toggles (false in fixed models; true only in negative bug models).
+const BUG_UNFENCED_COMMIT_AFTER_LEASE_EXPIRY: Bool;
+const BUG_APPEND_AFTER_TRUNCATION: Bool;
+const BUG_STALE_FILE_SIZE_LT_OFFSET: Bool;
+
+fn lease_held_by(lease: Lease, w: Worker, now: Int) -> Bool {
+    match lease {
+        Lease::Held { owner, expires_at } => owner == w && expires_at > now,
+        Lease::None => false,
+    }
+}
+
+struct State {
+    clock: Clock,
+    lease: Lease,
+    file: FileState,
+    checkpoint: Checkpoint,
+    workers: Map<Worker, WorkerPhase>,
+    committed_replace: Bool,
+    committed_append: Bool,
+    last_actor: Option<Worker>,
+    last_step: StepKind,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            clock: 0,
+            lease: Lease::None,
+            file: FileState { size: 1, epoch: 0 },
+            checkpoint: Checkpoint { byte_offset: 0, file_size: 1, epoch: 0 },
+            workers: {w -> WorkerPhase::Idle for w: Worker},
+            committed_replace: false,
+            committed_append: false,
+            last_actor: None,
+            last_step: StepKind::Init,
+        }
+    }
+
+    action tick(self) -> State {
+        require self.clock < MAX_CLOCK;
+        Self {
+            ..self,
+            clock: self.clock + 1,
+            last_step: StepKind::Tick,
+        }
+    }
+
+    action acquire_lease(self, w: Worker) -> State {
+        require self.workers[w] == WorkerPhase::Idle;
+        require self.clock < MAX_CLOCK;
+        let can_acquire = match self.lease {
+            Lease::None => true,
+            Lease::Held { owner: _, expires_at } => expires_at <= self.clock,
+        };
+        require can_acquire;
+        Self {
+            ..self,
+            lease: Lease::Held { owner: w, expires_at: self.clock + 1 },
+            last_step: StepKind::AcquireLease,
+        }
+    }
+
+    action renew_lease(self, w: Worker) -> State {
+        require lease_held_by(self.lease, w, self.clock);
+        Self {
+            ..self,
+            lease: Lease::Held { owner: w, expires_at: self.clock + 1 },
+            last_step: StepKind::RenewLease,
+        }
+    }
+
+    // `DELETE FROM sync_lease WHERE owner = ?1` never deletes a peer's newer lease.
+    action release_lease(self, w: Worker) -> State {
+        let owns_lease = match self.lease {
+            Lease::Held { owner, expires_at: _ } => owner == w,
+            Lease::None => false,
+        };
+        let next_lease = if owns_lease { Lease::None } else { self.lease };
+        Self {
+            ..self,
+            lease: next_lease,
+            workers: self.workers.update(w, WorkerPhase::Idle),
+            last_actor: Some(w),
+            last_step: StepKind::ReleaseLease,
+        }
+    }
+
+    action begin_sync(self, w: Worker) -> State {
+        require self.workers[w] == WorkerPhase::Idle;
+        require lease_held_by(self.lease, w, self.clock);
+        let need_replace = self.file.epoch != self.checkpoint.epoch
+        || self.file.size < self.checkpoint.byte_offset;
+        let parsed = self.file.size;
+        Self {
+            ..self,
+            workers:
+                self.workers.update(
+                    w,
+                    WorkerPhase::Syncing {
+                        file_epoch: self.file.epoch,
+                        base_size: self.checkpoint.file_size,
+                        parsed_end: parsed,
+                        replace_source: need_replace,
+                    },
+                ),
+            last_step: StepKind::BeginSync,
+        }
+    }
+
+    action file_append(self) -> State {
+        require self.file.size < MAX_POS;
+        Self {
+            ..self,
+            file:
+                FileState {
+                    ..self.file,
+                    size: self.file.size + 1,
+                },
+            last_step: StepKind::FileAppend,
+        }
+    }
+
+    action file_rewrite(self, new_size: BytePos) -> State {
+        require self.file.epoch < MAX_EPOCH;
+        require new_size <= 2;
+        Self {
+            ..self,
+            file: FileState { size: new_size, epoch: self.file.epoch + 1 },
+            last_step: StepKind::FileRewrite,
+        }
+    }
+
+    action commit(self, w: Worker) -> State {
+        require let WorkerPhase::Syncing {
+            file_epoch,
+            base_size,
+            parsed_end,
+            replace_source
+        } = self.workers[w];
+        require BUG_UNFENCED_COMMIT_AFTER_LEASE_EXPIRY || lease_held_by(self.lease, w, self.clock);
+        require BUG_APPEND_AFTER_TRUNCATION || replace_source || file_epoch == self.file.epoch;
+        // Active-file growth fix: record `file_size = max(base_size, parsed_end)` so
+        // `byte_offset <= file_size` always holds even when the file grew during parsing.
+        let recorded_size = if BUG_STALE_FILE_SIZE_LT_OFFSET {
+            base_size
+        } else if base_size >= parsed_end {
+            base_size
+        } else {
+            parsed_end
+        };
+        let next_epoch = if replace_source { self.file.epoch } else { file_epoch };
+        Self {
+            ..self,
+            checkpoint:
+                Checkpoint {
+                    byte_offset: parsed_end,
+                    file_size: recorded_size,
+                    epoch: next_epoch,
+                },
+            workers: self.workers.update(w, WorkerPhase::Idle),
+            committed_replace: self.committed_replace || replace_source,
+            committed_append: self.committed_append || !replace_source,
+            last_step: StepKind::Commit,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            self.file_append(),
+            any sz: BytePos { self.file_rewrite(sz), },
+            any w: Worker {
+                self.acquire_lease(w),
+                self.renew_lease(w),
+                self.release_lease(w),
+                self.begin_sync(w),
+                self.commit(w),
+            },
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // Recorded checkpoint `byte_offset` MUST never exceed recorded `file_size`.
+    fn checkpoint_offset_bounded(self) -> Bool {
+        self.checkpoint.byte_offset <= self.checkpoint.file_size
+    }
+
+    // A worker committing MUST hold an unexpired SQLite lease inside the commit transaction.
+    fn fenced_commit_exclusive(self, next: State) -> Bool {
+        if next.last_step == StepKind::Commit {
+            exists w: Worker {
+                match self.workers[w] {
+                    WorkerPhase::Syncing {
+                        file_epoch: _,
+                        base_size: _,
+                        parsed_end: _,
+                        replace_source: _,
+                    } => next.workers[w] == WorkerPhase::Idle
+                    && lease_held_by(self.lease, w, self.clock),
+                    WorkerPhase::Idle => false,
+                }
+            }
+        } else {
+            true
+        }
+    }
+
+    // An append commit (`replace_source == false`) MUST NOT run after the file was rewritten.
+    fn no_append_after_rewrite(self, next: State) -> Bool {
+        if next.last_step == StepKind::Commit {
+            exists w: Worker {
+                match self.workers[w] {
+                    WorkerPhase::Syncing {
+                        file_epoch,
+                        base_size: _,
+                        parsed_end: _,
+                        replace_source
+                    } => next.workers[w] == WorkerPhase::Idle
+                    && (!replace_source ==> file_epoch == self.file.epoch),
+                    WorkerPhase::Idle => false,
+                }
+            }
+        } else {
+            true
+        }
+    }
+
+    // Releasing a lease MUST NOT delete a lease owned by a different worker.
+    // Checking `last_step` + `last_actor`: if a non-owner ran `release_lease`, `lease` is unchanged.
+    fn release_preserves_peer_lease(self, next: State) -> Bool {
+        if next.last_step == StepKind::ReleaseLease {
+            match (self.lease, next.last_actor) {
+                (Lease::Held { owner, expires_at: _ }, Some(actor)) => (actor != owner)
+                ==> next.lease == self.lease,
+                _ => true,
+            }
+        } else {
+            true
+        }
+    }
+
+    // Reachability witness: sync can commit an append, observe a rewrite, commit a replace,
+    // and cleanly release the lease.
+    fn can_append_then_replace() -> Temporal {
+        possibly(
+            fn(s: State) {
+                s.committed_append && s.committed_replace && s.lease == Lease::None
+            }
+        )
+    }
+}
+
+model agent_session_sync {
+    type Worker = {w1, w2};
+    const BUG_UNFENCED_COMMIT_AFTER_LEASE_EXPIRY = false;
+    const BUG_APPEND_AFTER_TRUNCATION = false;
+    const BUG_STALE_FILE_SIZE_LT_OFFSET = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::checkpoint_offset_bounded];
+    step_properties = [
+        State::fenced_commit_exclusive,
+        State::no_append_after_rewrite,
+        State::release_preserves_peer_lease,
+    ];
+    symmetry = [Worker];
+    deadlock = false;
+}
+
+model agent_session_sync_reachability {
+    ..agent_session_sync;
+    symmetry = [];
+    properties = [State::can_append_then_replace];
+}
+
+// Negative bug model 1: committing without fencing against lease ownership/expiry.
+model bug_unfenced_commit_after_lease_expiry {
+    ..agent_session_sync;
+    const BUG_UNFENCED_COMMIT_AFTER_LEASE_EXPIRY = true;
+    expect = step_property(State::fenced_commit_exclusive);
+}
+
+// Negative bug model 2: committing an append after the source file was rewritten/truncated.
+model bug_append_after_truncation {
+    ..agent_session_sync;
+    const BUG_APPEND_AFTER_TRUNCATION = true;
+    expect = step_property(State::no_append_after_rewrite);
+}
+
+// Negative bug model 3: recording stale `file_size` smaller than the parsed `byte_offset`.
+model bug_stale_file_size_lt_offset {
+    ..agent_session_sync;
+    const BUG_STALE_FILE_SIZE_LT_OFFSET = true;
+    expect = invariant(State::checkpoint_offset_bounded);
+}

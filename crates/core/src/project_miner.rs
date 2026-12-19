@@ -269,20 +269,10 @@ pub async fn mine_project<S: MemoryStore + ?Sized>(
         summary.total_drawers += drawer_count;
 
         if options.log_progress && options.dry_run {
-            if options.dry_run {
-                println!(
-                    "    [DRY RUN] {} -> room:{} ({} drawers)",
-                    display_name, room, drawer_count
-                );
-            } else {
-                println!(
-                    "  ✓ [{:4}/{}] {:50} +{}",
-                    summary.files_processed + summary.files_skipped,
-                    summary.files_scanned,
-                    display_name.chars().take(50).collect::<String>(),
-                    drawer_count
-                );
-            }
+            println!(
+                "    [DRY RUN] {} -> room:{} ({} drawers)",
+                display_name, room, drawer_count
+            );
         }
 
         if options.dry_run {
@@ -569,40 +559,61 @@ fn detect_room_from_config(
         .collect::<String>()
         .to_lowercase();
     let path_parts = relative.split('/').collect::<Vec<_>>();
+    let normalized_rooms = routing
+        .config
+        .rooms
+        .iter()
+        .map(|room| {
+            let name_lower = room.name.to_lowercase();
+            let keywords_lower = room
+                .keywords
+                .iter()
+                .map(|keyword| keyword.to_lowercase())
+                .filter(|keyword| !keyword.is_empty())
+                .collect::<Vec<_>>();
+            (room.name.as_str(), name_lower, keywords_lower)
+        })
+        .collect::<Vec<_>>();
 
     for part in path_parts.iter().take(path_parts.len().saturating_sub(1)) {
-        for room in &routing.config.rooms {
-            let candidates = std::iter::once(room.name.as_str())
-                .chain(room.keywords.iter().map(String::as_str))
-                .map(|candidate| candidate.to_lowercase())
-                .collect::<Vec<_>>();
-            if candidates.iter().any(|candidate| {
-                *part == candidate || part.contains(candidate.as_str()) || candidate.contains(*part)
-            }) {
-                return Some(room.name.clone());
+        if part.is_empty() {
+            continue;
+        }
+        for (room_name, name_lower, keywords_lower) in &normalized_rooms {
+            let matches = std::iter::once(name_lower.as_str())
+                .chain(keywords_lower.iter().map(String::as_str))
+                .filter(|candidate| !candidate.is_empty())
+                .any(|candidate| {
+                    *part == candidate || part.contains(candidate) || candidate.contains(*part)
+                });
+            if matches {
+                return Some((*room_name).to_owned());
             }
         }
     }
 
-    for room in &routing.config.rooms {
-        let room_name = room.name.to_lowercase();
-        if room_name.contains(&filename) || filename.contains(&room_name) {
-            return Some(room.name.clone());
+    if !filename.is_empty() {
+        for (room_name, name_lower, _) in &normalized_rooms {
+            if !name_lower.is_empty()
+                && (name_lower.contains(&filename) || filename.contains(name_lower.as_str()))
+            {
+                return Some((*room_name).to_owned());
+            }
         }
     }
 
     let mut best_room = None;
     let mut best_score = 0usize;
-    for room in &routing.config.rooms {
-        let score = room
-            .keywords
+    for (room_name, name_lower, keywords_lower) in &normalized_rooms {
+        let score = keywords_lower
             .iter()
-            .chain(std::iter::once(&room.name))
-            .map(|keyword| content_lower.matches(&keyword.to_lowercase()).count())
+            .chain(std::iter::once(name_lower))
+            .filter(|keyword| !keyword.is_empty())
+            .map(|keyword| content_lower.matches(keyword.as_str()).count())
             .sum::<usize>();
         if score > best_score {
             best_score = score;
-            best_room = Some(room.name.clone());
+            best_room = Some((*room_name).to_owned());
         }
     }
 
@@ -731,14 +742,28 @@ fn chunk_rust(content: &str, relative_path: &str) -> Vec<MinedChunk> {
         );
     }
 
+    let mut unit_cursor = 0usize;
     ranges
         .into_iter()
         .map(|range| {
-            let code = content[range.clone()].to_owned();
-            let explicit_context = structural_units.iter().find(|unit| unit.range == range);
-            let inferred_context = parsed
-                .as_ref()
-                .and_then(|tree| rust_context_for_range(tree.root_node(), range.clone(), content));
+            while unit_cursor < structural_units.len()
+                && structural_units[unit_cursor].range.end <= range.start
+            {
+                unit_cursor += 1;
+            }
+            let explicit_context = structural_units
+                .get(unit_cursor)
+                .filter(|unit| unit.range == range);
+            let needs_inferred = explicit_context
+                .is_none_or(|unit| unit.symbol.is_none() || unit.enclosing.is_none());
+            let inferred_context = if needs_inferred {
+                parsed.as_ref().and_then(|tree| {
+                    rust_context_for_range(tree.root_node(), range.clone(), content)
+                })
+            } else {
+                None
+            };
+            let code = content[range].to_owned();
             let symbol = explicit_context
                 .and_then(|unit| unit.symbol.as_deref())
                 .or_else(|| {
@@ -1957,5 +1982,22 @@ mod tests {
         assert_eq!(*store.add_drawers_calls.lock().unwrap(), 1);
         assert_eq!(store.drawers.lock().unwrap().len(), STORE_WRITE_BATCH_SIZE);
         assert_eq!(pending.len(), 10);
+    }
+
+    #[test]
+    fn detect_room_from_config_ignores_empty_keywords() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("mempalace.yml"),
+            "wing: demo\nrooms:\n  - name: noise\n    keywords:\n      - \"\"\n  - name: auth\n    keywords:\n      - token\n",
+        )
+        .unwrap();
+        let file = root.join("notes.txt");
+        let routing = load_project_config(root).unwrap().unwrap();
+        assert_eq!(
+            detect_room(&file, "validate token expiration", Some(&routing), root),
+            "auth"
+        );
     }
 }
