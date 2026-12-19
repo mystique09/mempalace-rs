@@ -24,7 +24,7 @@ serde_yaml = "0.9.34"
 spock_trace = { version = "0.18.0", default-features = false, features = ["check", "tracing"] }
 tempfile = "3.23.0"
 thiserror = "2.0.17"
-tokio = { version = "1.51.0", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.51.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1.18.1", features = ["v5", "v7"] }
 
 [profile.dev]
