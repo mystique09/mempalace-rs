@@ -11,11 +11,9 @@ Tooling: **Spock 0.18.0** (`spock` CLI + `spock_trace = "0.18.0"` dev-dependency
 
 ## Sync Commit
 
-- Last confirmed sync commit: **`0a59d82`** (`feat(store,core,spec): harden SQLite, optimize search, fix sync/KG bugs, add Spock specs`).
-- Wave 2 is expected to wire graceful cooperative cancellation into MCP (`crates/mcp/src/lib.rs`) and CLI surfaces.
+- Last confirmed sync commit: **`6b225ef`** (`feat(mcp,cli,verify): wire warm cache, remine --mismatched, cooperative shutdown, and spock_trace suites`).
+- Cooperative cancellation (`BackgroundSyncHandle` in `crates/mcp/src/lib.rs:79-99, 245-311`) now handles MCP background sync shutdown cleanly with a bounded 2 s timeout fallback.
 - **Only move the sync commit forward** after confirming that every `.spock` model and `spock_*` conformance test still accurately describes the covered Rust code at the new commit.
-
-> **Open finding at `0a59d82`:** `McpServer::run_stdio()` (`crates/mcp/src/lib.rs:220-230`) still calls `background.abort()` on line 227 instead of cooperative cancellation that waits for lease release. The `mcp_concurrency` spec models the target clean-shutdown contract (`Stopping -> Stopped` with `sync_lease_held == false`), and `bug_abort_leaks_lease` proves the abort path violates `clean_shutdown_releases_lease`. Do not weaken the invariant to match `background.abort()`.
 
 ## Coverage Record
 
@@ -24,7 +22,7 @@ Tooling: **Spock 0.18.0** (`spock` CLI + `spock_trace = "0.18.0"` dev-dependency
 | `spec/embedding_lifecycle.spock` | `embedding_lifecycle`, `embedding_lifecycle_reachability`, `bug_panic_on_dim_mismatch`, `bug_stale_cache_after_local_write`, `bug_concurrent_remine_stomp` | `crates/store/src/lib.rs`: `VectorIndexCache` (L343), `VectorIndexCache::is_coherent` (L458), `SqliteMemoryStore::health` (L883), `SqliteMemoryStore::remine_mismatched` (L954), `SqliteMemoryStore::remine_all` (L1081), `SqliteMemoryStore::remine_all_inner` (L1097), `ensure_embedding_metadata_for` (L2118) | `crates/store/tests/spock_embedding_lifecycle.rs` |
 | `spec/agent_session_sync.spock` | `agent_session_sync`, `agent_session_sync_reachability`, `bug_unfenced_commit_after_lease_expiry`, `bug_append_after_truncation`, `bug_stale_file_size_lt_offset` | `crates/core/src/agent_sessions.rs`: `sync_agent_sessions` (L182), `sync_agent_sessions_with_progress` (L190), `sync_agent_sessions_cancellable` (L198), `renew_sync_lease` (L435), `sync_claude_memory_file` (L458), `sync_claude_file` (L573), `sync_codex_file` (L687); `crates/store/src/lib.rs`: `commit_agent_session_sync_inner` (L677), `try_acquire_agent_session_lease` (L2057), `renew_agent_session_lease` (L2080), `release_agent_session_lease` (L2094) | `crates/core/tests/spock_agent_session_sync.rs` |
 | `spec/knowledge_graph_temporal.spock` | `knowledge_graph_temporal`, `knowledge_graph_reachability`, `bug_toctou_duplicate_active_triple`, `bug_replace_orphans_entity` | `crates/core/src/knowledge_graph.rs`: `KnowledgeGraph::add_entity` (L106), `KnowledgeGraph::add_triple` (L130), `KnowledgeGraph::invalidate` (L200), `KnowledgeGraph::query_entity` (L225), `KnowledgeGraph::query_relationship` (L293) | `crates/core/tests/spock_knowledge_graph.rs` |
-| `spec/mcp_concurrency.spock` | `mcp_concurrency`, `mcp_concurrency_reachability`, `bug_panic_poisons_mutex`, `bug_abort_leaks_lease` | `crates/mcp/src/lib.rs`: `McpServer::run_stdio` (L220), `McpServer::spawn_background_session_sync` (L232), `McpServer::tool_status` (L257), `McpServer::tool_search` (L339); `crates/store/src/lib.rs`: `with_locked_conn` (L2108) | `crates/mcp/tests/spock_mcp_concurrency.rs` |
+| `spec/mcp_concurrency.spock` | `mcp_concurrency`, `mcp_concurrency_reachability`, `bug_panic_poisons_mutex`, `bug_abort_leaks_lease` | `crates/mcp/src/lib.rs`: `BackgroundSyncHandle` (L79), `McpServer::run_stdio` (L245), `McpServer::spawn_background_session_sync` (L257), `McpServer::tool_status` (L314), `McpServer::tool_search` (L401); `crates/store/src/lib.rs`: `with_locked_conn` (L2108) | `crates/mcp/tests/spock_mcp_concurrency.rs` |
 
 ## Commands
 
@@ -42,8 +40,6 @@ cargo clippy -p mempalace-core -p mempalace-store -p mempalace-mcp --tests -- -D
 cargo hakari generate --diff
 cargo fmt --all -- --check
 ```
-
-Note: At commit `0a59d82`, `spock fmt --check spec/` flags formatting diffs in all four `.spock` files. Running `spock fmt spec/` fixes formatting when editing specs.
 
 ## Plain-Language Properties and Harm
 
@@ -81,7 +77,7 @@ Note: At commit `0a59d82`, `spock fmt --check spec/` flags formatting diffs in a
 - **Assumptions & projections:**
   - `embedding_lifecycle` maps SQLite `PRAGMA data_version` (cross-connection counter starting at 1) to a logical `data_version` (`0..=2`) bumped by remine commits. Real `SqliteMemoryStore` integration tests load `minishlab/potion-code-16M-v2` offline from the local HuggingFace/MemPalace cache when present, and fall back to offline `health()` + schema checks when no local weights exist (never downloading from the network).
   - `agent_session_sync` drives real `sync_agent_sessions` against temp JSONL files using an in-memory `AgentSessionStore` mirroring SQLite lease-fencing semantics (`owner == ?1 AND expires_at_ms >= ?2`).
-  - `mcp_concurrency` exercises real `McpServer` concurrent `tool_status()` and error recovery (`tool_search` with a missing model path). Cooperative shutdown is not yet wired in `McpServer::run_stdio()` at `0a59d82`.
+  - `mcp_concurrency` exercises real `McpServer` concurrent `tool_status()` and error recovery (`tool_search` with a missing model path). Cooperative shutdown is wired via `BackgroundSyncHandle` (`crates/mcp/src/lib.rs:79-99, 245-311`).
 - **Explicit gaps (NOT verified here):**
   - Cross-process OS file-lock and WAL crash-recovery durability beyond SQLite's documented guarantees.
   - Unbounded row counts, multi-wing partial remines, and vector-cache eviction when `MEMPALACE_VECTOR_CACHE_MAX_MB` is exceeded.
