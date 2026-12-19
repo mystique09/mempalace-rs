@@ -46,16 +46,27 @@ The Rust CLI surface is intentionally smaller than the Python package. Do not do
 
 ## Verification
 
+### Local Dev Builds (`forge`)
+
+Use [`forge`](https://github.com/0xtlt/forge) (or `just` / `nu tools/local_dev.nu forge ...`) for all local development `build`, `check`, `test`, `clippy`, and `run` commands. `tools/local_dev.nu` and the `just` dev recipes automatically set `CARGO_INCREMENTAL=1`, `CARGO_PROFILE_DEV_DEBUG=0`, and `FORGE_EXPERIMENTAL_WINDOWS=1` on Windows (falling back to plain `cargo` only when `forge` is unavailable).
+
+- Keep the Forge store on the same filesystem as your worktrees so copy-on-write reflinks stay enabled (for example, `forge store config set F:\.forge-store`).
+- Cap the shared store so Forge garbage-collects old units automatically: `forge store config set --max-size 20G`.
+- Keep CI workflows, shipped `--release` builds, and non-build Cargo subcommands (`cargo fmt`, `cargo hakari`) on standard `cargo` (LLVM).
+
 Run the narrowest useful check for the code you touched. Common commands:
 
 ```bash
 cargo fmt --all
-cargo check --workspace
-cargo test --workspace
-cargo test -p mempalace-core
-cargo test -p mempalace-store
-cargo run --bin mempalace-rs -- --help
+forge check --locked --workspace --all-targets
+forge clippy --locked --workspace --all-targets -- -D warnings
+forge test --locked --workspace
+forge test --locked -p mempalace-core
+forge test --locked -p mempalace-store
+forge run --locked --bin mempalace-rs -- --help
 ```
+
+Or use the matching `just` recipes (`just check`, `just clippy`, `just test`, `just test-fast`, `just run --help`, `just verify`, `just build-release`).
 
 For CLI changes, verify the relevant `--help` output. For mining, config, AAAK, or storage changes, prefer the crate-level tests in the crate you modified.
 
@@ -65,7 +76,7 @@ Formal verification commands:
 spock fmt --check spec/
 spock lint spec/
 spock check
-cargo test --workspace --test 'spock_*'
+forge test --locked --workspace --test 'spock_*'
 ```
 
 ## Implementation Notes

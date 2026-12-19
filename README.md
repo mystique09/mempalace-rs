@@ -28,6 +28,7 @@ This repository is not yet a full Rust replacement for the Python package. The c
 ## Requirements
 
 - a recent Rust toolchain with Edition 2024 support
+- optional for faster local dev builds: [`forge`](https://github.com/0xtlt/forge), [`just`](https://github.com/casey/just), and [Nushell](https://www.nushell.sh/) (`nu`) for `justfile` / `tools/local_dev.nu` (plain `cargo` works as fallback and stays used for CI and `--release` builds)
 
 ## Quick Start
 
@@ -254,13 +255,25 @@ Synchronization uses stderr for diagnostics so stdout remains a valid MCP transp
 
 ## Development
 
-Useful commands while working in this repo:
+Use [`forge`](https://github.com/0xtlt/forge) (directly or via `just` / `nu tools/local_dev.nu forge ...`) for fast local development builds, checks, tests, clippy, and runs. `tools/local_dev.nu` applies `CARGO_INCREMENTAL=1`, `CARGO_PROFILE_DEV_DEBUG=0`, and `FORGE_EXPERIMENTAL_WINDOWS=1` on Windows, and falls back to plain `cargo` when `forge` is not installed. Keep `--release` builds, benchmarks, and non-build Cargo subcommands (`cargo fmt`, `cargo hakari`) on standard `cargo`.
+
+```bash
+just check          # forge check --locked --workspace --all-targets
+just clippy         # forge clippy --locked --workspace --all-targets -- -D warnings
+just test           # forge test --locked --workspace
+just test-fast      # forge test --fast --locked --workspace
+just run --help     # forge run --locked --bin mempalace-rs -- --help
+just build-release  # cargo build --locked --release --bin mempalace-rs --bin mempalace-mcp
+just verify         # fmt-check, hakari-check, clippy, test, and Spock checks
+```
+
+Equivalent direct commands (replace `forge` with `cargo` if `forge` is unavailable):
 
 ```bash
 cargo fmt --all
-cargo check --workspace
-cargo test --workspace
-cargo run --bin mempalace-rs -- --help
+forge check --locked --workspace --all-targets
+forge test --locked --workspace
+forge run --locked --bin mempalace-rs -- --help
 ```
 
 Formal verification (Spock specs and Rust conformance tests):
@@ -269,7 +282,7 @@ Formal verification (Spock specs and Rust conformance tests):
 spock fmt --check spec/
 spock lint spec/
 spock check
-cargo test --workspace --test 'spock_*'
+forge test --locked --workspace --test 'spock_*'
 ```
 
 The Rust LongMemEval adapter exercises the real SQLite store and embedding

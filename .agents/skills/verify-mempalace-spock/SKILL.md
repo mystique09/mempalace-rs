@@ -35,11 +35,13 @@ spock check spec/embedding_lifecycle.spock
 spock check spec/agent_session_sync.spock
 spock check spec/mcp_concurrency.spock
 spock check spec/knowledge_graph_temporal.spock
-cargo test --workspace --test 'spock_*'
-cargo clippy -p mempalace-core -p mempalace-store -p mempalace-mcp --tests -- -D warnings
+forge test --locked --workspace --test 'spock_*'
+forge clippy --locked -p mempalace-core -p mempalace-store -p mempalace-mcp --tests -- -D warnings
 cargo hakari generate --diff
 cargo fmt --all -- --check
 ```
+
+Or run `just spock-fmt-check`, `just spock-lint`, `just spock-check`, and `just spock-trace` (which run `forge` via `tools/local_dev.nu` with dev defaults and fall back to plain `cargo` if `forge` is unavailable).
 
 ## Plain-Language Properties and Harm
 
