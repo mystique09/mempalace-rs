@@ -1,0 +1,36 @@
+name: Cargo Rail Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependencies:
+    runs-on: ubicloud-standard-2
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install cargo-rail
+        run: cargo binstall cargo-rail --version 0.19.1 --no-confirm --disable-strategies compile
+
+      - name: Validate cargo-rail configuration
+        run: cargo rail config validate --strict
+
+      - name: Check workspace dependencies
+        run: cargo rail unify --check

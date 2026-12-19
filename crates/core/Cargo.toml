@@ -17,7 +17,6 @@ thiserror.workspace = true
 tree-sitter = "0.26.11"
 tree-sitter-rust = "0.24.2"
 uuid.workspace = true
-workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
 spock_trace.workspace = true

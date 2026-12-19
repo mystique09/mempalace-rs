@@ -52,7 +52,7 @@ Use [`forge`](https://github.com/0xtlt/forge) (or `just` / `nu tools/local_dev.n
 
 - Keep the Forge store on the same filesystem as your worktrees so copy-on-write reflinks stay enabled (for example, `forge store config set F:\.forge-store`).
 - Cap the shared store so Forge garbage-collects old units automatically: `forge store config set --max-size 20G`.
-- Keep CI workflows, shipped `--release` builds, and non-build Cargo subcommands (`cargo fmt`, `cargo hakari`) on standard `cargo` (LLVM).
+- Keep CI workflows, shipped `--release` builds, and non-build Cargo subcommands (`cargo fmt`, `cargo rail`) on standard `cargo` (LLVM).
 
 Run the narrowest useful check for the code you touched. Common commands:
 

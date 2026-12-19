@@ -37,7 +37,8 @@ spock check spec/mcp_concurrency.spock
 spock check spec/knowledge_graph_temporal.spock
 forge test --locked --workspace --test 'spock_*'
 forge clippy --locked -p mempalace-core -p mempalace-store -p mempalace-mcp --tests -- -D warnings
-cargo hakari generate --diff
+cargo rail config validate --strict
+cargo rail unify --check
 cargo fmt --all -- --check
 ```
 

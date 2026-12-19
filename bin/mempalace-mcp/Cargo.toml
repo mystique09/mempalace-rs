@@ -11,4 +11,3 @@ test = false
 [dependencies]
 mempalace-mcp = { path = "../../crates/mcp" }
 tokio.workspace = true
-workspace-hack = { version = "0.1", path = "../../crates/workspace-hack" }

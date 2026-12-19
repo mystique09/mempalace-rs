@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/mempalace-mcp", "bin/mempalace-rs", "crates/core", "crates/mcp", "crates/store", "crates/workspace-hack"]
+members = ["bin/mempalace-mcp", "bin/mempalace-rs", "crates/core", "crates/mcp", "crates/store"]
 resolver = "2"
 
 [workspace.package]
@@ -15,7 +15,7 @@ model2vec-rs = "0.2"
 futures = "0.3.31"
 ignore = "0.4.25"
 regex = "1.12.2"
-rmcp = { version = "1.2.0", features = ["server", "transport-io", "macros"] }
+rmcp = { version = "3.16.0", features = ["server", "transport-io", "macros"] }
 rusqlite = { version = "0.39.0", features = ["bundled"] }
 schemars = "1.0.4"
 serde = { version = "1.0.228", features = ["derive"] }

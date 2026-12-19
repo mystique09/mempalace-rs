@@ -24,11 +24,12 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
-hakari-check:
-    cargo hakari generate --diff
+check-deps:
+    cargo rail config validate --strict
+    cargo rail unify --check
 
-hakari-generate:
-    cargo hakari generate
+unify-deps:
+    cargo rail unify --backup
 
 spock-fmt-check:
     spock fmt --check spec/
@@ -51,4 +52,4 @@ run-mcp:
 build-release:
     cargo build --locked --release --bin mempalace-rs --bin mempalace-mcp
 
-verify: fmt-check hakari-check clippy test spock-fmt-check spock-lint spock-check
+verify: fmt-check check-deps clippy test spock-fmt-check spock-lint spock-check

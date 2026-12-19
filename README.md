@@ -22,7 +22,6 @@ This repository is not yet a full Rust replacement for the Python package. The c
 - `crates/core/` - config, AAAK dialect, project miner, knowledge graph, shared types
 - `crates/store/` - SQLite-backed `MemoryStore` implementation with model2vec-rs embeddings
 - `crates/mcp/` - MCP tool definitions and server wiring
-- `crates/workspace-hack/` - cargo-hakari support crate
 - `mempalace/` - reference Python implementation, benchmarks, examples, and upstream docs
 
 ## Requirements
@@ -255,7 +254,7 @@ Synchronization uses stderr for diagnostics so stdout remains a valid MCP transp
 
 ## Development
 
-Use [`forge`](https://github.com/0xtlt/forge) (directly or via `just` / `nu tools/local_dev.nu forge ...`) for fast local development builds, checks, tests, clippy, and runs. `tools/local_dev.nu` applies `CARGO_INCREMENTAL=1`, `CARGO_PROFILE_DEV_DEBUG=0`, and `FORGE_EXPERIMENTAL_WINDOWS=1` on Windows, and falls back to plain `cargo` when `forge` is not installed. Keep `--release` builds, benchmarks, and non-build Cargo subcommands (`cargo fmt`, `cargo hakari`) on standard `cargo`.
+Use [`forge`](https://github.com/0xtlt/forge) (directly or via `just` / `nu tools/local_dev.nu forge ...`) for fast local development builds, checks, tests, clippy, and runs. `tools/local_dev.nu` applies `CARGO_INCREMENTAL=1`, `CARGO_PROFILE_DEV_DEBUG=0`, and `FORGE_EXPERIMENTAL_WINDOWS=1` on Windows, and falls back to plain `cargo` when `forge` is not installed. Keep `--release` builds, benchmarks, and non-build Cargo subcommands (`cargo fmt`, `cargo rail`) on standard `cargo`.
 
 ```bash
 just check          # forge check --locked --workspace --all-targets
@@ -264,7 +263,7 @@ just test           # forge test --locked --workspace
 just test-fast      # forge test --fast --locked --workspace
 just run --help     # forge run --locked --bin mempalace-rs -- --help
 just build-release  # cargo build --locked --release --bin mempalace-rs --bin mempalace-mcp
-just verify         # fmt-check, hakari-check, clippy, test, and Spock checks
+just verify         # fmt-check, check-deps (cargo rail), clippy, test, and Spock checks
 ```
 
 Equivalent direct commands (replace `forge` with `cargo` if `forge` is unavailable):
