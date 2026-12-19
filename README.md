@@ -149,7 +149,7 @@ Environment variables:
 
 - `MEMPALACE_PALACE_PATH`
 - `MEMPAL_PALACE_PATH`
-- `MEMPALACE_VECTOR_CACHE_MAX_MB` - caps the bounded in-memory vector cache (default `256` MiB). The warm cache is enabled by default in `mempalace-mcp` and disabled by default in single-shot CLI commands. If the estimated dense buffer exceeds the limit, search falls back cleanly to the streaming SQLite scan.
+- `MEMPALACE_VECTOR_CACHE_MAX_MB` - caps the bounded in-memory SQ8 (`i8`) wing/room-partitioned vector cache (default `256` MiB, fitting ~997k 256-dim rows; ~4× smaller than `f32`). Enabled by default in `mempalace-mcp` with incremental delta updates (`drawer_mutations`), a 4-connection SQLite WAL reader pool, SIMD (`AVX2`/`NEON`/scalar) Stage 1 scoring, and Stage 2 exact `f32` rescoring. Disabled by default in single-shot CLI commands. If the estimated buffer exceeds the limit, search falls back cleanly to the streaming SQLite scan.
 
 ### Agent-session synchronization
 

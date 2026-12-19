@@ -11,7 +11,7 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Weekday};
 use model2vec_rs::model::StaticModel;
-use rusqlite::{Connection, params, params_from_iter, types::Value};
+use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value};
 
 use mempalace_core::{
     AgentSessionCheckpoint, AgentSessionCommit, AgentSessionStore, ContentKind, Drawer,
@@ -30,6 +30,13 @@ const SQL_IN_CHUNK_SIZE: usize = 500;
 const DEFAULT_VECTOR_CACHE_MAX_MB: usize = 256;
 const PARALLEL_CACHE_THRESHOLD: usize = 4096;
 const REMINE_BATCH_SIZE: i64 = 256;
+const SQLITE_READ_POOL_SIZE: usize = 4;
+const MAX_INCREMENTAL_MUTATIONS: usize = 4096;
+const MUTATION_LOG_RETAIN_ROWS: i64 = 8192;
+const COARSE_RESCORE_EXTRA: usize = 512;
+const KIND_TOMBSTONE: u8 = u8::MAX;
+const SLAB_COMPACT_MIN_TOMBSTONES: usize = 256;
+const MAX_SIMD_I8_DIM: usize = 16_384;
 
 static REMINE_TABLE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -104,6 +111,25 @@ CREATE INDEX IF NOT EXISTS idx_drawers_wing_room ON drawers(wing, room);
 CREATE INDEX IF NOT EXISTS idx_drawers_source_file ON drawers(source_file) WHERE source_file IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_drawers_room ON drawers(room);
 CREATE INDEX IF NOT EXISTS idx_drawers_wing_room_kind ON drawers(wing, room, content_kind);
+CREATE INDEX IF NOT EXISTS idx_drawers_embedding_len ON drawers(length(embedding));
+
+CREATE TABLE IF NOT EXISTS drawer_mutations (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    drawer_rowid INTEGER NOT NULL,
+    op           INTEGER NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS drawers_mut_ai AFTER INSERT ON drawers BEGIN
+    INSERT INTO drawer_mutations(drawer_rowid, op) VALUES (new.rowid, 1);
+END;
+
+CREATE TRIGGER IF NOT EXISTS drawers_mut_au AFTER UPDATE OF embedding, wing, room, content_kind ON drawers BEGIN
+    INSERT INTO drawer_mutations(drawer_rowid, op) VALUES (new.rowid, 2);
+END;
+
+CREATE TRIGGER IF NOT EXISTS drawers_mut_ad AFTER DELETE ON drawers BEGIN
+    INSERT INTO drawer_mutations(drawer_rowid, op) VALUES (old.rowid, 3);
+END;
 ";
 
 /// Derive the local cache directory basename for a model repo slug.
@@ -175,7 +201,22 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_drawers_source_file ON drawers(source_file) WHERE source_file IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_drawers_room ON drawers(room);
-         CREATE INDEX IF NOT EXISTS idx_drawers_wing_room_kind ON drawers(wing, room, content_kind);",
+         CREATE INDEX IF NOT EXISTS idx_drawers_wing_room_kind ON drawers(wing, room, content_kind);
+         CREATE INDEX IF NOT EXISTS idx_drawers_embedding_len ON drawers(length(embedding));
+         CREATE TABLE IF NOT EXISTS drawer_mutations (
+             seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+             drawer_rowid INTEGER NOT NULL,
+             op           INTEGER NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS drawers_mut_ai AFTER INSERT ON drawers BEGIN
+             INSERT INTO drawer_mutations(drawer_rowid, op) VALUES (new.rowid, 1);
+         END;
+         CREATE TRIGGER IF NOT EXISTS drawers_mut_au AFTER UPDATE OF embedding, wing, room, content_kind ON drawers BEGIN
+             INSERT INTO drawer_mutations(drawer_rowid, op) VALUES (new.rowid, 2);
+         END;
+         CREATE TRIGGER IF NOT EXISTS drawers_mut_ad AFTER DELETE ON drawers BEGIN
+             INSERT INTO drawer_mutations(drawer_rowid, op) VALUES (old.rowid, 3);
+         END;",
     )?;
     Ok(())
 }
@@ -327,83 +368,349 @@ fn vector_cache_max_bytes() -> usize {
 
 fn intern_string(
     dict: &mut Vec<String>,
-    map: &mut HashMap<String, u32>,
+    map: &mut HashMap<String, u16>,
     value: &str,
-) -> Option<u32> {
+) -> Option<u16> {
     if let Some(&id) = map.get(value) {
         return Some(id);
     }
-    let id = u32::try_from(dict.len()).ok()?;
+    let id = u16::try_from(dict.len()).ok()?;
     let owned = value.to_owned();
     dict.push(owned.clone());
     map.insert(owned, id);
     Some(id)
 }
 
+fn prune_mutation_log(conn: &Connection, retain_rows: i64) -> Result<()> {
+    let max_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM drawer_mutations",
+        [],
+        |row| row.get(0),
+    )?;
+    if max_seq > retain_rows {
+        let cutoff = max_seq.saturating_sub(retain_rows);
+        conn.execute(
+            "DELETE FROM drawer_mutations WHERE seq <= ?1",
+            params![cutoff],
+        )?;
+    }
+    Ok(())
+}
+
+fn mutation_log_bounds(conn: &Connection) -> Result<(i64, i64)> {
+    let (min_seq, max_seq): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM drawer_mutations",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((min_seq, max_seq))
+}
+
+fn configure_reader_connection(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA cache_size = -2048;
+         PRAGMA mmap_size = 0;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
+struct SqliteReadPool {
+    readers: Vec<Mutex<Connection>>,
+    cursor: AtomicUsize,
+}
+
+impl SqliteReadPool {
+    fn open(db_path: &Path, count: usize) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let mut readers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let conn = Connection::open_with_flags(db_path, flags)?;
+            configure_reader_connection(&conn)?;
+            readers.push(Mutex::new(conn));
+        }
+        Ok(Self {
+            readers,
+            cursor: AtomicUsize::new(0),
+        })
+    }
+
+    fn with_reader<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        let len = self.readers.len();
+        let start = self.cursor.fetch_add(1, AtomicOrdering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.readers[idx].try_lock() {
+                Ok(guard) => return f(&guard),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(MempalaceError::LockPoisoned("sqlite_reader"));
+                }
+            }
+        }
+        let guard = self.readers[start]
+            .lock()
+            .map_err(|_| MempalaceError::LockPoisoned("sqlite_reader"))?;
+        f(&guard)
+    }
+}
+
+/// Symmetric per-vector SQ8 quantization for an L2-normalized vector.
+/// Returns the dequantization scale (`max_abs / 127.0`), writing `i8` values into `out`.
+fn quantize_sq8_normalized(values: &[f32], out: &mut [i8]) -> f32 {
+    let mut max_abs = 0.0_f32;
+    for &value in values {
+        let abs = value.abs();
+        if abs > max_abs {
+            max_abs = abs;
+        }
+    }
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        out.fill(0);
+        return 0.0;
+    }
+    let scale = max_abs / 127.0;
+    let inv_scale = 127.0 / max_abs;
+    for (dst, &value) in out.iter_mut().zip(values) {
+        *dst = (value * inv_scale).round().clamp(-127.0, 127.0) as i8;
+    }
+    scale
+}
+
+/// Normalizes a raw little-endian `f32` blob into `norm_buf` and quantizes to SQ8 in `q_buf`.
+/// Returns `Some(scale)` on valid blobs, or `None` if `blob.len() != dim * 4`.
+fn blob_to_sq8(blob: &[u8], norm_buf: &mut [f32], q_buf: &mut [i8]) -> Option<f32> {
+    let dim = norm_buf.len();
+    if blob.len() != dim.saturating_mul(std::mem::size_of::<f32>()) || q_buf.len() != dim {
+        return None;
+    }
+    let mut norm_sq = 0.0_f32;
+    let (chunks, _) = blob.as_chunks::<4>();
+    for (dst, chunk) in norm_buf.iter_mut().zip(chunks) {
+        let value = f32::from_le_bytes(*chunk);
+        *dst = value;
+        norm_sq += value * value;
+    }
+    if norm_sq > 0.0 {
+        let inv_norm = 1.0 / norm_sq.sqrt();
+        if inv_norm.is_finite() {
+            for dst in norm_buf.iter_mut() {
+                *dst *= inv_norm;
+            }
+        } else {
+            norm_buf.fill(0.0);
+        }
+    } else {
+        norm_buf.fill(0.0);
+    }
+    Some(quantize_sq8_normalized(norm_buf, q_buf))
+}
+
+struct RoomSlab {
+    /// Flat SQ8 vectors of length `rowids.len() * dim`.
+    vectors_i8: Vec<i8>,
+    /// Per-vector dequantization scale (`max_abs / 127.0`).
+    scales: Vec<f32>,
+    /// Sorted ascending rowids aligned with `vectors_i8`, `scales`, and `kinds`.
+    rowids: Vec<i64>,
+    /// `ContentKind` byte or `KIND_TOMBSTONE` for logically deleted slots.
+    kinds: Vec<u8>,
+    tombstones: usize,
+}
+
+impl RoomSlab {
+    fn new() -> Self {
+        Self {
+            vectors_i8: Vec::new(),
+            scales: Vec::new(),
+            rowids: Vec::new(),
+            kinds: Vec::new(),
+            tombstones: 0,
+        }
+    }
+
+    fn live_len(&self) -> usize {
+        self.rowids.len().saturating_sub(self.tombstones)
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.vectors_i8.shrink_to_fit();
+        self.scales.shrink_to_fit();
+        self.rowids.shrink_to_fit();
+        self.kinds.shrink_to_fit();
+    }
+
+    fn lookup_index(&self, rowid: i64) -> Option<usize> {
+        let first = *self.rowids.first()?;
+        let last = *self.rowids.last()?;
+        if rowid < first || rowid > last {
+            return None;
+        }
+        let idx = self.rowids.binary_search(&rowid).ok()?;
+        (self.kinds[idx] != KIND_TOMBSTONE).then_some(idx)
+    }
+
+    fn insert_or_replace(&mut self, rowid: i64, q_vec: &[i8], scale: f32, kind: u8) -> bool {
+        let dim = q_vec.len();
+        if let Some(&last) = self.rowids.last()
+            && rowid > last
+        {
+            self.rowids.push(rowid);
+            self.kinds.push(kind);
+            self.scales.push(scale);
+            self.vectors_i8.extend_from_slice(q_vec);
+            return true;
+        }
+        match self.rowids.binary_search(&rowid) {
+            Ok(idx) => {
+                let was_tombstone = self.kinds[idx] == KIND_TOMBSTONE;
+                if was_tombstone {
+                    self.tombstones = self.tombstones.saturating_sub(1);
+                }
+                self.kinds[idx] = kind;
+                self.scales[idx] = scale;
+                let start = idx * dim;
+                self.vectors_i8[start..start + dim].copy_from_slice(q_vec);
+                was_tombstone
+            }
+            Err(idx) => {
+                self.rowids.insert(idx, rowid);
+                self.kinds.insert(idx, kind);
+                self.scales.insert(idx, scale);
+                let byte_idx = idx * dim;
+                self.vectors_i8
+                    .splice(byte_idx..byte_idx, q_vec.iter().copied());
+                true
+            }
+        }
+    }
+
+    fn tombstone(&mut self, rowid: i64, dim: usize) -> bool {
+        let Some(first) = self.rowids.first().copied() else {
+            return false;
+        };
+        let Some(last) = self.rowids.last().copied() else {
+            return false;
+        };
+        if rowid < first || rowid > last {
+            return false;
+        }
+        let Ok(idx) = self.rowids.binary_search(&rowid) else {
+            return false;
+        };
+        if self.kinds[idx] == KIND_TOMBSTONE {
+            return false;
+        }
+        self.kinds[idx] = KIND_TOMBSTONE;
+        self.tombstones += 1;
+        if self.tombstones > SLAB_COMPACT_MIN_TOMBSTONES
+            && self.tombstones.saturating_mul(16) >= self.rowids.len()
+        {
+            self.compact(dim);
+        }
+        true
+    }
+
+    fn compact(&mut self, dim: usize) {
+        let live = self.live_len();
+        let mut vectors_i8 = Vec::with_capacity(live.saturating_mul(dim));
+        let mut scales = Vec::with_capacity(live);
+        let mut rowids = Vec::with_capacity(live);
+        let mut kinds = Vec::with_capacity(live);
+        for (idx, &kind) in self.kinds.iter().enumerate() {
+            if kind == KIND_TOMBSTONE {
+                continue;
+            }
+            let start = idx * dim;
+            vectors_i8.extend_from_slice(&self.vectors_i8[start..start + dim]);
+            scales.push(self.scales[idx]);
+            rowids.push(self.rowids[idx]);
+            kinds.push(kind);
+        }
+        self.vectors_i8 = vectors_i8;
+        self.scales = scales;
+        self.rowids = rowids;
+        self.kinds = kinds;
+        self.tombstones = 0;
+    }
+}
+
 struct VectorIndexCache {
     data_version: i64,
     write_epoch: u64,
+    last_mutation_seq: i64,
     dim: usize,
-    /// Pre-normalized contiguous flat buffer of length `rowids.len() * dim`.
-    vectors: Vec<f32>,
-    /// Sorted ascending rowids aligned with `vectors`, `kinds`, `wing_ids`, `room_ids`.
-    rowids: Vec<i64>,
-    kinds: Vec<u8>,
-    wing_ids: Vec<u32>,
-    room_ids: Vec<u32>,
+    slabs: Vec<RoomSlab>,
     wings: Vec<String>,
     rooms: Vec<String>,
+    wing_map: HashMap<String, u16>,
+    room_map: HashMap<String, u16>,
+    wing_to_slabs: Vec<Vec<usize>>,
+    room_to_slabs: Vec<Vec<usize>>,
+    wing_room_slab: HashMap<(u16, u16), usize>,
+    live_rows: usize,
     mismatched_rows: usize,
+    mismatched_rowids: HashSet<i64>,
 }
 
 impl VectorIndexCache {
+    fn estimate_bytes(total_rows: usize, dim: usize) -> Option<usize> {
+        // Per row: dim * i8 + f32 scale (4) + i64 rowid (8) + u8 kind (1).
+        total_rows.checked_mul(dim.checked_add(13)?)
+    }
+
     fn load(
         conn: &Connection,
         dim: usize,
         write_epoch: u64,
         max_bytes: usize,
     ) -> Result<Option<Self>> {
-        if dim == 0 || max_bytes == 0 {
+        if dim == 0 || dim > MAX_SIMD_I8_DIM || max_bytes == 0 {
             return Ok(None);
         }
         let total_rows: i64 =
             conn.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?;
         let total_rows_usize = usize::try_from(total_rows.max(0)).unwrap_or(usize::MAX);
-        let estimated_bytes = total_rows_usize
-            .checked_mul(dim)
-            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()));
-        if estimated_bytes.is_none_or(|bytes| bytes > max_bytes) {
+        if Self::estimate_bytes(total_rows_usize, dim).is_none_or(|bytes| bytes > max_bytes) {
             return Ok(None);
         }
 
         let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        let expected_bytes = dim.saturating_mul(std::mem::size_of::<f32>());
+        let (_, last_mutation_seq) = mutation_log_bounds(conn)?;
 
-        let mut vectors = Vec::with_capacity(total_rows_usize.saturating_mul(dim));
-        let mut rowids = Vec::with_capacity(total_rows_usize);
-        let mut kinds = Vec::with_capacity(total_rows_usize);
-        let mut wing_ids = Vec::with_capacity(total_rows_usize);
-        let mut room_ids = Vec::with_capacity(total_rows_usize);
+        let mut slabs = Vec::<RoomSlab>::new();
         let mut wings = Vec::new();
         let mut rooms = Vec::new();
         let mut wing_map = HashMap::new();
         let mut room_map = HashMap::new();
-        let mut mismatched_rows = 0_usize;
+        let mut wing_to_slabs = Vec::<Vec<usize>>::new();
+        let mut room_to_slabs = Vec::<Vec<usize>>::new();
+        let mut wing_room_slab = HashMap::<(u16, u16), usize>::new();
+        let mut live_rows = 0_usize;
+        let mut mismatched_rowids = HashSet::new();
 
         let mut stmt = conn.prepare(
             "SELECT rowid, embedding, content_kind, wing, room FROM drawers ORDER BY rowid",
         )?;
         let mut rows = stmt.query([])?;
-        let mut temp_vec = vec![0.0_f32; dim];
+        let mut norm_buf = vec![0.0_f32; dim];
+        let mut q_buf = vec![0_i8; dim];
 
         while let Some(row) = rows.next()? {
             let rowid: i64 = row.get(0)?;
             let blob = blob_ref(row, 1)?;
-            if blob.len() != expected_bytes {
-                mismatched_rows += 1;
+            let Some(scale) = blob_to_sq8(blob, &mut norm_buf, &mut q_buf) else {
+                mismatched_rowids.insert(rowid);
                 continue;
-            }
-            let kind = ContentKind::from_db_str(str_ref(row, 2)?);
+            };
+            let kind = content_kind_to_u8(ContentKind::from_db_str(str_ref(row, 2)?));
             let wing = str_ref(row, 3)?;
             let room = str_ref(row, 4)?;
             let Some(wing_id) = intern_string(&mut wings, &mut wing_map, wing) else {
@@ -412,46 +719,51 @@ impl VectorIndexCache {
             let Some(room_id) = intern_string(&mut rooms, &mut room_map, room) else {
                 return Ok(None);
             };
-
-            let mut norm_sq = 0.0_f32;
-            let (chunks, _) = blob.as_chunks::<4>();
-            for (dst, chunk) in temp_vec.iter_mut().zip(chunks) {
-                let value = f32::from_le_bytes(*chunk);
-                *dst = value;
-                norm_sq += value * value;
+            while wing_to_slabs.len() <= wing_id as usize {
+                wing_to_slabs.push(Vec::new());
             }
-            if norm_sq > 0.0 {
-                let inv_norm = 1.0 / norm_sq.sqrt();
-                if inv_norm.is_finite() {
-                    for dst in &mut temp_vec {
-                        *dst *= inv_norm;
-                    }
-                } else {
-                    temp_vec.fill(0.0);
-                }
-            } else {
-                temp_vec.fill(0.0);
+            while room_to_slabs.len() <= room_id as usize {
+                room_to_slabs.push(Vec::new());
             }
-
-            vectors.extend_from_slice(&temp_vec);
-            rowids.push(rowid);
-            kinds.push(content_kind_to_u8(kind));
-            wing_ids.push(wing_id);
-            room_ids.push(room_id);
+            let slab_idx = *wing_room_slab.entry((wing_id, room_id)).or_insert_with(|| {
+                let idx = slabs.len();
+                slabs.push(RoomSlab::new());
+                wing_to_slabs[wing_id as usize].push(idx);
+                room_to_slabs[room_id as usize].push(idx);
+                idx
+            });
+            let slab = &mut slabs[slab_idx];
+            slab.rowids.push(rowid);
+            slab.kinds.push(kind);
+            slab.scales.push(scale);
+            slab.vectors_i8.extend_from_slice(&q_buf);
+            live_rows += 1;
         }
 
+        for slab in &mut slabs {
+            slab.shrink_to_fit();
+        }
+        slabs.shrink_to_fit();
+        wing_to_slabs.shrink_to_fit();
+        room_to_slabs.shrink_to_fit();
+
+        let mismatched_rows = mismatched_rowids.len();
         Ok(Some(Self {
             data_version,
             write_epoch,
+            last_mutation_seq,
             dim,
-            vectors,
-            rowids,
-            kinds,
-            wing_ids,
-            room_ids,
+            slabs,
             wings,
             rooms,
+            wing_map,
+            room_map,
+            wing_to_slabs,
+            room_to_slabs,
+            wing_room_slab,
+            live_rows,
             mismatched_rows,
+            mismatched_rowids,
         }))
     }
 
@@ -459,28 +771,161 @@ impl VectorIndexCache {
         self.data_version == data_version && self.write_epoch == write_epoch && self.dim == dim
     }
 
-    fn lookup_index(&self, rowid: i64) -> Option<usize> {
-        self.rowids.binary_search(&rowid).ok()
+    /// Attempts to apply incremental mutations from `drawer_mutations` in place.
+    /// Returns `Ok(true)` if the cache is now synchronized, or `Ok(false)` if a full rebuild is required.
+    fn try_apply_mutations(
+        &mut self,
+        conn: &Connection,
+        data_version: i64,
+        write_epoch: u64,
+        min_seq: i64,
+        max_seq: i64,
+        max_bytes: usize,
+    ) -> Result<bool> {
+        if max_seq < self.last_mutation_seq {
+            return Ok(false);
+        }
+        if max_seq == self.last_mutation_seq {
+            // An external writer may have bypassed triggers (raw SQLite mutation or restore).
+            if data_version != self.data_version {
+                return Ok(false);
+            }
+            self.write_epoch = write_epoch;
+            return Ok(true);
+        }
+        // Mutation log was pruned past our cursor — gap means full rebuild.
+        if min_seq > self.last_mutation_seq.saturating_add(1) {
+            return Ok(false);
+        }
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT drawer_rowid FROM drawer_mutations WHERE seq > ?1 AND seq <= ?2",
+        )?;
+        let mutated_rowids = stmt
+            .query_map(params![self.last_mutation_seq, max_seq], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if mutated_rowids.len() > MAX_INCREMENTAL_MUTATIONS {
+            return Ok(false);
+        }
+
+        let mut lookup_stmt = conn.prepare_cached(
+            "SELECT embedding, content_kind, wing, room FROM drawers WHERE rowid = ?1",
+        )?;
+        let mut norm_buf = vec![0.0_f32; self.dim];
+        let mut q_buf = vec![0_i8; self.dim];
+
+        for rowid in mutated_rowids {
+            // Remove any previous entry for `rowid`.
+            self.mismatched_rowids.remove(&rowid);
+            for slab in &mut self.slabs {
+                if slab.tombstone(rowid, self.dim) {
+                    self.live_rows = self.live_rows.saturating_sub(1);
+                }
+            }
+
+            let fetched = match lookup_stmt.query_row(params![rowid], |row| {
+                let blob = blob_ref(row, 0)?.to_vec();
+                let kind = content_kind_to_u8(ContentKind::from_db_str(str_ref(row, 1)?));
+                let wing = str_ref(row, 2)?.to_owned();
+                let room = str_ref(row, 3)?.to_owned();
+                Ok((blob, kind, wing, room))
+            }) {
+                Ok(row) => Some(row),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(err) => return Err(err.into()),
+            };
+
+            let Some((blob, kind, wing, room)) = fetched else {
+                continue;
+            };
+            let Some(scale) = blob_to_sq8(&blob, &mut norm_buf, &mut q_buf) else {
+                self.mismatched_rowids.insert(rowid);
+                continue;
+            };
+            let Some(wing_id) = intern_string(&mut self.wings, &mut self.wing_map, &wing) else {
+                return Ok(false);
+            };
+            let Some(room_id) = intern_string(&mut self.rooms, &mut self.room_map, &room) else {
+                return Ok(false);
+            };
+            while self.wing_to_slabs.len() <= wing_id as usize {
+                self.wing_to_slabs.push(Vec::new());
+            }
+            while self.room_to_slabs.len() <= room_id as usize {
+                self.room_to_slabs.push(Vec::new());
+            }
+            let slab_idx = *self
+                .wing_room_slab
+                .entry((wing_id, room_id))
+                .or_insert_with(|| {
+                    let idx = self.slabs.len();
+                    self.slabs.push(RoomSlab::new());
+                    self.wing_to_slabs[wing_id as usize].push(idx);
+                    self.room_to_slabs[room_id as usize].push(idx);
+                    idx
+                });
+            if self.slabs[slab_idx].insert_or_replace(rowid, &q_buf, scale, kind) {
+                self.live_rows += 1;
+            }
+        }
+
+        if Self::estimate_bytes(self.live_rows, self.dim).is_none_or(|b| b > max_bytes) {
+            return Ok(false);
+        }
+
+        self.mismatched_rows = self.mismatched_rowids.len();
+        self.last_mutation_seq = max_seq;
+        self.data_version = data_version;
+        self.write_epoch = write_epoch;
+        Ok(true)
     }
 
-    fn row_vector(&self, index: usize) -> Option<&[f32]> {
-        let start = index.checked_mul(self.dim)?;
-        let end = start.checked_add(self.dim)?;
-        self.vectors.get(start..end)
+    fn lookup_kind(&self, rowid: i64, wing_id: Option<u16>, room_id: Option<u16>) -> Option<u8> {
+        match (wing_id, room_id) {
+            (Some(wid), Some(rid)) => {
+                let &slab_idx = self.wing_room_slab.get(&(wid, rid))?;
+                let slab = &self.slabs[slab_idx];
+                slab.lookup_index(rowid).map(|idx| slab.kinds[idx])
+            }
+            (Some(wid), None) => {
+                let slab_indices = self.wing_to_slabs.get(wid as usize)?;
+                for &slab_idx in slab_indices {
+                    let slab = &self.slabs[slab_idx];
+                    if let Some(idx) = slab.lookup_index(rowid) {
+                        return Some(slab.kinds[idx]);
+                    }
+                }
+                None
+            }
+            (None, Some(rid)) => {
+                let slab_indices = self.room_to_slabs.get(rid as usize)?;
+                for &slab_idx in slab_indices {
+                    let slab = &self.slabs[slab_idx];
+                    if let Some(idx) = slab.lookup_index(rowid) {
+                        return Some(slab.kinds[idx]);
+                    }
+                }
+                None
+            }
+            (None, None) => {
+                for slab in &self.slabs {
+                    if let Some(idx) = slab.lookup_index(rowid) {
+                        return Some(slab.kinds[idx]);
+                    }
+                }
+                None
+            }
+        }
     }
 
-    fn wing_id(&self, wing: &str) -> Option<u32> {
-        self.wings
-            .iter()
-            .position(|item| item == wing)
-            .and_then(|idx| u32::try_from(idx).ok())
+    fn wing_id(&self, wing: &str) -> Option<u16> {
+        self.wing_map.get(wing).copied()
     }
 
-    fn room_id(&self, room: &str) -> Option<u32> {
-        self.rooms
-            .iter()
-            .position(|item| item == room)
-            .and_then(|idx| u32::try_from(idx).ok())
+    fn room_id(&self, room: &str) -> Option<u16> {
+        self.room_map.get(room).copied()
     }
 }
 
@@ -488,12 +933,13 @@ impl VectorIndexCache {
 pub struct SqliteMemoryStore {
     embedder: Arc<EmbeddingBackend>,
     conn: Arc<Mutex<Connection>>,
+    read_pool: Arc<SqliteReadPool>,
     embedding_model: String,
     remine_lock: Arc<tokio::sync::Mutex<()>>,
     write_epoch: Arc<AtomicU64>,
     mismatch_warned: Arc<AtomicBool>,
     vector_cache_enabled: bool,
-    vector_cache: Arc<RwLock<Option<Arc<VectorIndexCache>>>>,
+    vector_cache: Arc<RwLock<Option<VectorIndexCache>>>,
 }
 
 impl SqliteMemoryStore {
@@ -567,6 +1013,8 @@ impl SqliteMemoryStore {
             Err(error) => return Err(error.into()),
         };
 
+        let read_pool = SqliteReadPool::open(&db_path, SQLITE_READ_POOL_SIZE)?;
+
         Ok(Self {
             embedder: Arc::new(EmbeddingBackend::Model2Vec {
                 repo_or_path,
@@ -574,6 +1022,7 @@ impl SqliteMemoryStore {
                 dimension: AtomicUsize::new(stored_dimension),
             }),
             conn: Arc::new(Mutex::new(conn)),
+            read_pool: Arc::new(read_pool),
             embedding_model,
             remine_lock: Arc::new(tokio::sync::Mutex::new(())),
             write_epoch: Arc::new(AtomicU64::new(0)),
@@ -612,9 +1061,12 @@ impl SqliteMemoryStore {
         initialize_legacy_embedding_model(&conn).unwrap();
         initialize_embedding_representation(&conn).unwrap();
 
+        let read_pool = SqliteReadPool::open(&db_path, SQLITE_READ_POOL_SIZE).unwrap();
+
         Self {
             embedder: Arc::new(EmbeddingBackend::Deterministic { dim }),
             conn: Arc::new(Mutex::new(conn)),
+            read_pool: Arc::new(read_pool),
             embedding_model: embedding_model.into(),
             remine_lock: Arc::new(tokio::sync::Mutex::new(())),
             write_epoch: Arc::new(AtomicU64::new(0)),
@@ -649,6 +1101,15 @@ impl SqliteMemoryStore {
     {
         let conn = Arc::clone(&self.conn);
         self.run_blocking(move || with_locked_conn(&conn, f)).await
+    }
+
+    async fn run_with_reader<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let pool = Arc::clone(&self.read_pool);
+        self.run_blocking(move || pool.with_reader(f)).await
     }
 
     fn search_filter_parts(query: &SearchQuery, prefix: &str) -> (String, Vec<Value>) {
@@ -815,6 +1276,7 @@ impl SqliteMemoryStore {
                 ],
             )?;
             transaction.commit()?;
+            let _ = prune_mutation_log(conn, MUTATION_LOG_RETAIN_ROWS);
             if written > 0 || commit.replace_source {
                 write_epoch.fetch_add(1, AtomicOrdering::Release);
             }
@@ -829,13 +1291,9 @@ impl SqliteMemoryStore {
         limit.min(1024).saturating_mul(8).clamp(1024, 8192)
     }
 
-    fn ensure_or_refresh_vector_cache(
-        &self,
-        conn: &Connection,
-        dim: usize,
-    ) -> Result<Option<Arc<VectorIndexCache>>> {
-        if !self.vector_cache_enabled || dim == 0 {
-            return Ok(None);
+    fn ensure_or_refresh_vector_cache(&self, conn: &Connection, dim: usize) -> Result<bool> {
+        if !self.vector_cache_enabled || dim == 0 || dim > MAX_SIMD_I8_DIM {
+            return Ok(false);
         }
         let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
         let current_epoch = self.write_epoch.load(AtomicOrdering::Acquire);
@@ -847,25 +1305,41 @@ impl SqliteMemoryStore {
             if let Some(cache) = guard.as_ref()
                 && cache.is_coherent(data_version, current_epoch, dim)
             {
-                return Ok(Some(Arc::clone(cache)));
+                return Ok(true);
             }
         }
-        let loaded = VectorIndexCache::load(conn, dim, current_epoch, vector_cache_max_bytes())?;
+
+        let max_bytes = vector_cache_max_bytes();
+        let (min_seq, max_seq) = mutation_log_bounds(conn)?;
+
         let mut guard = self
             .vector_cache
             .write()
             .map_err(|_| MempalaceError::LockPoisoned("vector_cache"))?;
-        match loaded {
-            Some(cache) => {
-                let arc = Arc::new(cache);
-                *guard = Some(Arc::clone(&arc));
-                Ok(Some(arc))
+        if let Some(cache) = guard.as_mut()
+            && cache.dim == dim
+        {
+            if cache.is_coherent(data_version, current_epoch, dim) {
+                return Ok(true);
             }
-            None => {
-                *guard = None;
-                Ok(None)
+            if cache.try_apply_mutations(
+                conn,
+                data_version,
+                current_epoch,
+                min_seq,
+                max_seq,
+                max_bytes,
+            )? {
+                return Ok(true);
             }
         }
+
+        // Drop the old cache BEFORE allocating the new one so peak RSS never doubles.
+        *guard = None;
+        let loaded = VectorIndexCache::load(conn, dim, current_epoch, max_bytes)?;
+        let available = loaded.is_some();
+        *guard = loaded;
+        Ok(available)
     }
 
     fn warn_mismatched_once(&self, mismatched_rows: usize, expected_dim: usize) {
@@ -886,7 +1360,7 @@ impl SqliteMemoryStore {
         let vector_cache_enabled = self.vector_cache_enabled;
         let vector_cache = Arc::clone(&self.vector_cache);
 
-        self.run_with_conn(move |conn| {
+        self.run_with_reader(move |conn| {
             let embedding_model = stored_embedding_model(conn)?;
             let embedding_representation = stored_embedding_representation(conn)?;
             let mismatched_embedding_rows = if let Some(dim) = embedding_dim.filter(|&d| d > 0) {
@@ -898,7 +1372,7 @@ impl SqliteMemoryStore {
                 )?;
                 count.max(0) as usize
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT length(embedding), COUNT(*) FROM drawers GROUP BY length(embedding)",
                 )?;
                 let counts = stmt
@@ -916,7 +1390,7 @@ impl SqliteMemoryStore {
                 .read()
                 .map_err(|_| MempalaceError::LockPoisoned("vector_cache"))?
                 .as_ref()
-                .map_or(0, |cache| cache.rowids.len());
+                .map_or(0, |cache| cache.live_rows);
 
             Ok(StoreHealth {
                 embedding_model,
@@ -939,6 +1413,7 @@ impl SqliteMemoryStore {
         self.run_with_conn(move |conn| {
             let deleted = conn.execute("DELETE FROM drawers WHERE wing = ?1", params![wing])?;
             if deleted > 0 {
+                let _ = prune_mutation_log(conn, MUTATION_LOG_RETAIN_ROWS);
                 write_epoch.fetch_add(1, AtomicOrdering::Release);
             }
             Ok(deleted)
@@ -1297,6 +1772,7 @@ impl SqliteMemoryStore {
             }
 
             transaction.commit()?;
+            let _ = prune_mutation_log(conn, if wing_commit.is_none() { 1 } else { MUTATION_LOG_RETAIN_ROWS });
             write_epoch.fetch_add(1, AtomicOrdering::Release);
             if wing_commit.is_none() {
                 mismatch_warned.store(false, AtomicOrdering::Relaxed);
@@ -1366,6 +1842,7 @@ impl MemoryStore for SqliteMemoryStore {
                 }
             }
             tx.commit()?;
+            let _ = prune_mutation_log(conn, MUTATION_LOG_RETAIN_ROWS);
             write_epoch.fetch_add(1, AtomicOrdering::Release);
             Ok(())
         })
@@ -1374,8 +1851,8 @@ impl MemoryStore for SqliteMemoryStore {
 
     async fn get_drawer(&self, drawer_id: &str) -> Result<Option<Drawer>> {
         let drawer_id = drawer_id.to_owned();
-        self.run_with_conn(move |conn| {
-            let mut stmt = conn.prepare(
+        self.run_with_reader(move |conn| {
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
                  FROM drawers WHERE id = ?1",
             )?;
@@ -1409,6 +1886,7 @@ impl MemoryStore for SqliteMemoryStore {
                 params![source_file],
             )?;
             if deleted > 0 {
+                let _ = prune_mutation_log(conn, MUTATION_LOG_RETAIN_ROWS);
                 write_epoch.fetch_add(1, AtomicOrdering::Release);
             }
             Ok(deleted)
@@ -1418,7 +1896,7 @@ impl MemoryStore for SqliteMemoryStore {
 
     async fn list_drawers(&self, wing: Option<&str>) -> Result<Vec<Drawer>> {
         let wing = wing.map(str::to_owned);
-        self.run_with_conn(move |conn| {
+        self.run_with_reader(move |conn| {
             let (sql, params_vec): (&str, Vec<Value>) = if let Some(w) = wing {
                 (
                     "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
@@ -1433,7 +1911,7 @@ impl MemoryStore for SqliteMemoryStore {
                 )
             };
 
-            let mut stmt = conn.prepare(sql)?;
+            let mut stmt = conn.prepare_cached(sql)?;
             let rows = stmt
                 .query_map(params_from_iter(params_vec), row_to_drawer)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1448,7 +1926,7 @@ impl MemoryStore for SqliteMemoryStore {
         }
 
         let embedding_model = self.embedding_model.clone();
-        self.run_with_conn(move |conn| {
+        self.run_with_reader(move |conn| {
             ensure_embedding_metadata_for(conn, &embedding_model, false)
         })
         .await?;
@@ -1484,190 +1962,304 @@ impl MemoryStore for SqliteMemoryStore {
             .map(|vector| normalize_vector_slice(vector))
             .collect::<Vec<_>>();
 
-        // Check/refresh warm vector cache under a brief connection lock, then score outside the lock.
-        let cached_index = if self.vector_cache_enabled {
+        // Check/refresh warm SQ8 cache under a reader connection, then score in-place under read lock.
+        let cache_ready = if self.vector_cache_enabled {
             let store_clone = self.clone();
-            let conn = Arc::clone(&self.conn);
+            let pool = Arc::clone(&self.read_pool);
             self.run_blocking(move || {
-                with_locked_conn(&conn, |conn| {
-                    store_clone.ensure_or_refresh_vector_cache(conn, query_dim)
-                })
+                pool.with_reader(|conn| store_clone.ensure_or_refresh_vector_cache(conn, query_dim))
+            })
+            .await?
+        } else {
+            false
+        };
+
+        let query_views_targets = query_views.iter().map(|v| v.target).collect::<Vec<_>>();
+        let has_metadata_filter = query.wing.is_some() || query.room.is_some();
+
+        // Try the warm SQ8 cache first (Stage 1 coarse -> Stage 2 exact f32 rescore).
+        let cached_stage1 = if cache_ready {
+            let vector_cache = Arc::clone(&self.vector_cache);
+            let query_wing = query.wing.clone();
+            let query_room = query.room.clone();
+            let norm_queries_for_score = norm_queries.clone();
+            let targets_for_score = query_views_targets.clone();
+            let nonzero_for_score = query_is_nonzero.clone();
+            let coarse_limit = retrieval_limit.saturating_add(COARSE_RESCORE_EXTRA);
+            self.run_blocking(move || {
+                let guard = vector_cache
+                    .read()
+                    .map_err(|_| MempalaceError::LockPoisoned("vector_cache"))?;
+                let Some(cache) = guard.as_ref() else {
+                    return Ok(None);
+                };
+                if cache.dim != query_dim || (has_metadata_filter && cache.mismatched_rows > 0) {
+                    return Ok(None);
+                }
+                let wing_id = match query_wing.as_deref() {
+                    Some(wing) => match cache.wing_id(wing) {
+                        Some(id) => Some(id),
+                        None => return Ok(Some(None)),
+                    },
+                    None => None,
+                };
+                let room_id = match query_room.as_deref() {
+                    Some(room) => match cache.room_id(room) {
+                        Some(id) => Some(id),
+                        None => return Ok(Some(None)),
+                    },
+                    None => None,
+                };
+                let (coarse_heaps, valid_count, has_code, has_general) = score_cache_sq8(
+                    cache,
+                    &norm_queries_for_score,
+                    &targets_for_score,
+                    &nonzero_for_score,
+                    wing_id,
+                    room_id,
+                    coarse_limit,
+                );
+                Ok(Some(Some((
+                    coarse_heaps,
+                    valid_count,
+                    cache.mismatched_rows,
+                    wing_id,
+                    room_id,
+                    has_code,
+                    has_general,
+                ))))
             })
             .await?
         } else {
             None
         };
 
-        // Decide whether the warm cache can satisfy this query directly.
-        let has_metadata_filter = query.wing.is_some() || query.room.is_some();
-        let use_cache = cached_index.as_ref().is_some_and(|cache| {
-            cache.dim == query_dim && (!has_metadata_filter || cache.mismatched_rows == 0)
-        });
-
         let (
             vector_heaps,
             mut known_scores,
             valid_rows,
             mut mismatched_rows,
-            cache_meta,
+            used_cache_filter,
             filtered_kinds,
             scan_has_code,
             scan_has_general,
-        ) = if use_cache {
-            let Some(cache) = cached_index else {
-                return Ok(Vec::new());
-            };
-            let wing_id = match query.wing.as_deref() {
-                Some(wing) => match cache.wing_id(wing) {
-                    Some(id) => Some(id),
-                    None => return Ok(Vec::new()),
-                },
-                None => None,
-            };
-            let room_id = match query.room.as_deref() {
-                Some(room) => match cache.room_id(room) {
-                    Some(id) => Some(id),
-                    None => return Ok(Vec::new()),
-                },
-                None => None,
-            };
-            let cache_for_score = Arc::clone(&cache);
-            let norm_queries_for_score = norm_queries.clone();
-            let query_views_targets = query_views.iter().map(|v| v.target).collect::<Vec<_>>();
-            let query_is_nonzero_for_score = query_is_nonzero.clone();
-            let (heaps, valid_count, has_code, has_general) = self
-                .run_blocking(move || {
-                    Ok(score_cache(
-                        &cache_for_score,
-                        &norm_queries_for_score,
-                        &query_views_targets,
-                        &query_is_nonzero_for_score,
-                        wing_id,
-                        room_id,
-                        retrieval_limit,
-                    ))
-                })
-                .await?;
-            let mismatched = cache.mismatched_rows;
-            let known = HashMap::<i64, f32>::new();
-            (
-                heaps,
-                known,
+        ) = match cached_stage1 {
+            Some(None) => return Ok(Vec::new()),
+            Some(Some((
+                coarse_heaps,
                 valid_count,
                 mismatched,
-                Some((cache, wing_id, room_id)),
-                None,
+                wing_id,
+                room_id,
                 has_code,
                 has_general,
-            )
-        } else {
-            let conn = Arc::clone(&self.conn);
-            let query_for_scan = query.clone();
-            let norm_queries_for_scan = norm_queries.clone();
-            let query_views_targets = query_views.iter().map(|v| v.target).collect::<Vec<_>>();
-            let query_is_nonzero_for_scan = query_is_nonzero.clone();
-            let (heaps, valid_count, mismatched, kinds_map, has_code, has_general) = self
-                .run_blocking(move || {
-                    with_locked_conn(&conn, |conn| {
-                        let (filter_where, filter_params) =
-                            SqliteMemoryStore::search_filter_clause(&query_for_scan);
-                        let vector_sql = format!(
-                            "SELECT rowid, embedding, content_kind FROM drawers {filter_where}"
-                        );
-                        let mut vector_stmt = conn.prepare(&vector_sql)?;
-                        let mut vector_rows = vector_stmt.query(params_from_iter(filter_params))?;
-                        let mut heaps = query_views_targets
+            ))) => {
+                // Stage 2: Exact f32 rescore of the deduplicated Stage 1 candidate union.
+                let mut shortlist = Vec::new();
+                for heap in &coarse_heaps {
+                    shortlist.extend(heap.iter().map(|Reverse(c)| c.rowid));
+                }
+                shortlist.sort_unstable();
+                shortlist.dedup();
+
+                let pool = Arc::clone(&self.read_pool);
+                let norm_queries_for_rescore = norm_queries.clone();
+                let targets_for_rescore = query_views_targets.clone();
+                let nonzero_for_rescore = query_is_nonzero.clone();
+                let (exact_heaps, extra_mismatched) = self
+                    .run_blocking(move || {
+                        let mut heaps = targets_for_rescore
                             .iter()
                             .map(|_| BinaryHeap::with_capacity(retrieval_limit.saturating_add(1)))
                             .collect::<Vec<BinaryHeap<Reverse<VectorCandidate>>>>();
-                        let view_count = query_views_targets.len();
+                        let view_count = targets_for_rescore.len();
                         let mut active_mask = vec![false; view_count];
                         let mut view_scores = vec![0.0_f32; view_count];
-                        let mut valid_rows = 0_usize;
-                        let mut mismatched_rows = 0_usize;
-                        let mut has_code = false;
-                        let mut has_general = false;
-                        let track_filtered_kinds =
-                            query_for_scan.wing.is_some() || query_for_scan.room.is_some();
-                        let mut filtered_kinds = if track_filtered_kinds {
-                            Some(HashMap::<i64, ContentKind>::new())
-                        } else {
-                            None
-                        };
+                        let mut rescore_mismatched = 0_usize;
 
-                        while let Some(row) = vector_rows.next()? {
-                            let rowid: i64 = row.get(0)?;
-                            let blob = blob_ref(row, 1)?;
-                            if blob.len() != expected_bytes {
-                                mismatched_rows += 1;
-                                continue;
-                            }
-                            let content_kind = ContentKind::from_db_str(str_ref(row, 2)?);
-                            valid_rows += 1;
-                            if content_kind == ContentKind::Code {
-                                has_code = true;
-                            } else {
-                                has_general = true;
-                            }
-                            if let Some(map) = filtered_kinds.as_mut() {
-                                map.insert(rowid, content_kind);
-                            }
-
-                            let mut any_active = false;
-                            for (idx, target) in query_views_targets.iter().enumerate() {
-                                let active = target.applies_to(content_kind)
-                                    && query_is_nonzero_for_scan[idx];
-                                active_mask[idx] = active;
-                                any_active |= active;
-                            }
-                            if any_active {
-                                score_blob_multiview(
-                                    blob,
-                                    &norm_queries_for_scan,
-                                    &active_mask,
-                                    &mut view_scores,
+                        pool.with_reader(|conn| {
+                            for chunk in shortlist.chunks(SQL_IN_CHUNK_SIZE) {
+                                let ph = placeholders(chunk.len());
+                                let sql = format!(
+                                    "SELECT rowid, embedding, content_kind FROM drawers WHERE rowid IN ({ph})"
                                 );
+                                let mut stmt = conn.prepare(&sql)?;
+                                let mut rows = stmt.query(params_from_iter(
+                                    chunk.iter().copied().map(Value::Integer),
+                                ))?;
+                                while let Some(row) = rows.next()? {
+                                    let rowid: i64 = row.get(0)?;
+                                    let blob = blob_ref(row, 1)?;
+                                    if blob.len() != expected_bytes {
+                                        rescore_mismatched += 1;
+                                        continue;
+                                    }
+                                    let content_kind = ContentKind::from_db_str(str_ref(row, 2)?);
+                                    let mut any_active = false;
+                                    for (idx, target) in targets_for_rescore.iter().enumerate() {
+                                        let active = target.applies_to(content_kind)
+                                            && nonzero_for_rescore[idx];
+                                        active_mask[idx] = active;
+                                        any_active |= active;
+                                    }
+                                    if any_active {
+                                        score_blob_multiview(
+                                            blob,
+                                            &norm_queries_for_rescore,
+                                            &active_mask,
+                                            &mut view_scores,
+                                        );
+                                    }
+                                    for ((target, &is_nonzero), (heap, &similarity)) in
+                                        targets_for_rescore
+                                            .iter()
+                                            .zip(&nonzero_for_rescore)
+                                            .zip(heaps.iter_mut().zip(&view_scores))
+                                    {
+                                        if !target.applies_to(content_kind) {
+                                            continue;
+                                        }
+                                        let sim = if is_nonzero { similarity } else { 0.0 };
+                                        retain_top_candidate(
+                                            heap,
+                                            VectorCandidate {
+                                                rowid,
+                                                similarity: sim,
+                                            },
+                                            retrieval_limit,
+                                        );
+                                    }
+                                }
                             }
-                            for ((target, &is_nonzero), (heap, &similarity)) in query_views_targets
+                            Ok(())
+                        })?;
+                        Ok((heaps, rescore_mismatched))
+                    })
+                    .await?;
+                (
+                    exact_heaps,
+                    HashMap::<i64, f32>::new(),
+                    valid_count,
+                    mismatched.saturating_add(extra_mismatched),
+                    Some((wing_id, room_id)),
+                    None,
+                    has_code,
+                    has_general,
+                )
+            }
+            None => {
+                let pool = Arc::clone(&self.read_pool);
+                let query_for_scan = query.clone();
+                let norm_queries_for_scan = norm_queries.clone();
+                let query_views_targets_scan = query_views_targets.clone();
+                let query_is_nonzero_for_scan = query_is_nonzero.clone();
+                let (heaps, valid_count, mismatched, kinds_map, has_code, has_general) = self
+                    .run_blocking(move || {
+                        pool.with_reader(|conn| {
+                            let (filter_where, filter_params) =
+                                SqliteMemoryStore::search_filter_clause(&query_for_scan);
+                            let vector_sql = format!(
+                                "SELECT rowid, embedding, content_kind FROM drawers {filter_where}"
+                            );
+                            let mut vector_stmt = conn.prepare_cached(&vector_sql)?;
+                            let mut vector_rows =
+                                vector_stmt.query(params_from_iter(filter_params))?;
+                            let mut heaps = query_views_targets_scan
                                 .iter()
-                                .zip(&query_is_nonzero_for_scan)
-                                .zip(heaps.iter_mut().zip(&view_scores))
-                            {
-                                if !target.applies_to(content_kind) {
+                                .map(|_| {
+                                    BinaryHeap::with_capacity(retrieval_limit.saturating_add(1))
+                                })
+                                .collect::<Vec<BinaryHeap<Reverse<VectorCandidate>>>>();
+                            let view_count = query_views_targets_scan.len();
+                            let mut active_mask = vec![false; view_count];
+                            let mut view_scores = vec![0.0_f32; view_count];
+                            let mut valid_rows = 0_usize;
+                            let mut mismatched_rows = 0_usize;
+                            let mut has_code = false;
+                            let mut has_general = false;
+                            let track_filtered_kinds =
+                                query_for_scan.wing.is_some() || query_for_scan.room.is_some();
+                            let mut filtered_kinds = if track_filtered_kinds {
+                                Some(HashMap::<i64, ContentKind>::new())
+                            } else {
+                                None
+                            };
+
+                            while let Some(row) = vector_rows.next()? {
+                                let rowid: i64 = row.get(0)?;
+                                let blob = blob_ref(row, 1)?;
+                                if blob.len() != expected_bytes {
+                                    mismatched_rows += 1;
                                     continue;
                                 }
-                                let sim = if is_nonzero { similarity } else { 0.0 };
-                                retain_top_candidate(
-                                    heap,
-                                    VectorCandidate {
-                                        rowid,
-                                        similarity: sim,
-                                    },
-                                    retrieval_limit,
-                                );
+                                let content_kind = ContentKind::from_db_str(str_ref(row, 2)?);
+                                valid_rows += 1;
+                                if content_kind == ContentKind::Code {
+                                    has_code = true;
+                                } else {
+                                    has_general = true;
+                                }
+                                if let Some(map) = filtered_kinds.as_mut() {
+                                    map.insert(rowid, content_kind);
+                                }
+
+                                let mut any_active = false;
+                                for (idx, target) in query_views_targets_scan.iter().enumerate() {
+                                    let active = target.applies_to(content_kind)
+                                        && query_is_nonzero_for_scan[idx];
+                                    active_mask[idx] = active;
+                                    any_active |= active;
+                                }
+                                if any_active {
+                                    score_blob_multiview(
+                                        blob,
+                                        &norm_queries_for_scan,
+                                        &active_mask,
+                                        &mut view_scores,
+                                    );
+                                }
+                                for ((target, &is_nonzero), (heap, &similarity)) in
+                                    query_views_targets_scan
+                                        .iter()
+                                        .zip(&query_is_nonzero_for_scan)
+                                        .zip(heaps.iter_mut().zip(&view_scores))
+                                {
+                                    if !target.applies_to(content_kind) {
+                                        continue;
+                                    }
+                                    let sim = if is_nonzero { similarity } else { 0.0 };
+                                    retain_top_candidate(
+                                        heap,
+                                        VectorCandidate {
+                                            rowid,
+                                            similarity: sim,
+                                        },
+                                        retrieval_limit,
+                                    );
+                                }
                             }
-                        }
-                        Ok((
-                            heaps,
-                            valid_rows,
-                            mismatched_rows,
-                            filtered_kinds,
-                            has_code,
-                            has_general,
-                        ))
+                            Ok((
+                                heaps,
+                                valid_rows,
+                                mismatched_rows,
+                                filtered_kinds,
+                                has_code,
+                                has_general,
+                            ))
+                        })
                     })
-                })
-                .await?;
-            (
-                heaps,
-                HashMap::<i64, f32>::new(),
-                valid_count,
-                mismatched,
-                None,
-                kinds_map,
-                has_code,
-                has_general,
-            )
+                    .await?;
+                (
+                    heaps,
+                    HashMap::<i64, f32>::new(),
+                    valid_count,
+                    mismatched,
+                    None,
+                    kinds_map,
+                    has_code,
+                    has_general,
+                )
+            }
         };
 
         if valid_rows == 0 && mismatched_rows > 0 {
@@ -1699,23 +2291,34 @@ impl MemoryStore for SqliteMemoryStore {
             }
         }
 
-        // Compute view-0 scores for any non-view-0 cache hits in memory without reading blobs.
-        let conn = Arc::clone(&self.conn);
+        let pool = Arc::clone(&self.read_pool);
+        let vector_cache = Arc::clone(&self.vector_cache);
         let original_query_norm = norm_queries.into_iter().next().unwrap_or_default();
         let original_query_nonzero = query_is_nonzero.first().copied().unwrap_or(false);
         let store_warn = self.clone();
 
         self.run_blocking(move || {
-            let fts_results = with_locked_conn(&conn, |conn| {
-                let eligibility = if let Some((ref cache, wing_id, room_id)) = cache_meta {
-                    FtsEligibility::Cached {
-                        cache,
-                        wing_id,
-                        room_id,
-                        has_code: scan_has_code,
-                        has_general: scan_has_general,
+            let fts_results = pool.with_reader(|conn| {
+                if let Some((wing_id, room_id)) = used_cache_filter {
+                    let guard = vector_cache
+                        .read()
+                        .map_err(|_| MempalaceError::LockPoisoned("vector_cache"))?;
+                    if let Some(cache) = guard.as_ref() {
+                        return fts_ranked_candidates_with_eligibility(
+                            conn,
+                            &query,
+                            retrieval_limit,
+                            FtsEligibility::Cached {
+                                cache,
+                                wing_id,
+                                room_id,
+                                has_code: scan_has_code,
+                                has_general: scan_has_general,
+                            },
+                        );
                     }
-                } else if let Some(ref kinds) = filtered_kinds {
+                }
+                let eligibility = if let Some(ref kinds) = filtered_kinds {
                     FtsEligibility::FilteredMap {
                         kinds,
                         has_code: scan_has_code,
@@ -1727,12 +2330,7 @@ impl MemoryStore for SqliteMemoryStore {
                         has_general: scan_has_general,
                     }
                 };
-                fts_ranked_candidates_with_eligibility(
-                    conn,
-                    &query,
-                    retrieval_limit,
-                    eligibility,
-                )
+                fts_ranked_candidates_with_eligibility(conn, &query, retrieval_limit, eligibility)
             })?;
 
             for ranked_rowids in fts_results {
@@ -1748,25 +2346,6 @@ impl MemoryStore for SqliteMemoryStore {
             let mut ordered_rowids = fused_scores.keys().copied().collect::<Vec<_>>();
             ordered_rowids.sort_unstable();
 
-            // Resolve view-0 similarity for warm-cache hits directly in memory.
-            if let Some((ref cache, _, _)) = cache_meta {
-                for &rowid in &ordered_rowids {
-                    if known_scores.contains_key(&rowid) {
-                        continue;
-                    }
-                    if let Some(index) = cache.lookup_index(rowid)
-                        && let Some(vec) = cache.row_vector(index)
-                    {
-                        let sim = if original_query_nonzero {
-                            dot_product(&original_query_norm, vec).clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        known_scores.insert(rowid, sim);
-                    }
-                }
-            }
-
             let mut rowids_known = Vec::new();
             let mut rowids_need_blob = Vec::new();
             for rowid in ordered_rowids {
@@ -1780,7 +2359,7 @@ impl MemoryStore for SqliteMemoryStore {
             let mut hits = Vec::with_capacity(rowids_known.len() + rowids_need_blob.len());
             let mut fetch_mismatched = 0_usize;
 
-            with_locked_conn(&conn, |conn| {
+            pool.with_reader(|conn| {
                 for chunk in rowids_known.chunks(SQL_IN_CHUNK_SIZE) {
                     let ph = placeholders(chunk.len());
                     let fetch_sql = format!(
@@ -1864,7 +2443,7 @@ impl MemoryStore for SqliteMemoryStore {
     }
 
     async fn status(&self) -> Result<StoreStatus> {
-        self.run_with_conn(|conn| {
+        self.run_with_reader(|conn| {
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM drawers", [], |row| row.get(0))?;
             Ok(StoreStatus {
@@ -1876,7 +2455,7 @@ impl MemoryStore for SqliteMemoryStore {
 
     async fn has_source_file(&self, source_file: &str) -> Result<bool> {
         let source_file = source_file.to_owned();
-        self.run_with_conn(move |conn| {
+        self.run_with_reader(move |conn| {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM drawers WHERE source_file = ?1",
                 params![source_file],
@@ -1888,8 +2467,8 @@ impl MemoryStore for SqliteMemoryStore {
     }
 
     async fn source_files(&self) -> Result<HashSet<String>> {
-        self.run_with_conn(|conn| {
-            let mut stmt = conn.prepare(
+        self.run_with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
                 "SELECT DISTINCT source_file FROM drawers WHERE source_file IS NOT NULL",
             )?;
             let files = stmt
@@ -1901,8 +2480,8 @@ impl MemoryStore for SqliteMemoryStore {
     }
 
     async fn room_counts(&self) -> Result<Vec<RoomStatus>> {
-        self.run_with_conn(|conn| {
-            let mut stmt = conn.prepare(
+        self.run_with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
                 "SELECT wing, room, COUNT(*) as cnt FROM drawers GROUP BY wing, room ORDER BY wing, room",
             )?;
             let rows = stmt
@@ -1920,8 +2499,8 @@ impl MemoryStore for SqliteMemoryStore {
     }
 
     async fn room_graph_summaries(&self) -> Result<Vec<RoomGraphSummary>> {
-        self.run_with_conn(|conn| {
-            let mut stmt = conn.prepare(
+        self.run_with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
                 "SELECT room, wing, COUNT(*), MAX(substr(filed_at, 1, 10))
                  FROM drawers
                  WHERE room != '' AND room != 'general'
@@ -1945,7 +2524,7 @@ impl MemoryStore for SqliteMemoryStore {
 
     async fn diary_drawers(&self, wing: &str, limit: usize) -> Result<(Vec<Drawer>, usize)> {
         let wing = wing.to_owned();
-        self.run_with_conn(move |conn| {
+        self.run_with_reader(move |conn| {
             let total: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM drawers WHERE wing = ?1 AND room = 'diary'",
                 params![&wing],
@@ -1954,7 +2533,7 @@ impl MemoryStore for SqliteMemoryStore {
             if limit == 0 {
                 return Ok((Vec::new(), total.max(0) as usize));
             }
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at
                  FROM drawers
                  WHERE wing = ?1 AND room = 'diary'
@@ -1979,8 +2558,8 @@ impl AgentSessionStore for SqliteMemoryStore {
     ) -> Result<Option<AgentSessionCheckpoint>> {
         let adapter = adapter.to_owned();
         let source_key = source_key.to_owned();
-        self.run_with_conn(move |conn| {
-            let mut statement = conn.prepare(
+        self.run_with_reader(move |conn| {
+            let mut statement = conn.prepare_cached(
                 "SELECT adapter, source_key, source_path, file_size, modified_ns,
                         byte_offset, fingerprint, parser_version, cursor_json, updated_at
                  FROM agent_session_sync_state
@@ -2011,7 +2590,7 @@ impl AgentSessionStore for SqliteMemoryStore {
     async fn agent_session_root_initialized(&self, adapter: &str, root: &str) -> Result<bool> {
         let adapter = adapter.to_owned();
         let root = root.to_owned();
-        self.run_with_conn(move |conn| {
+        self.run_with_reader(move |conn| {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM agent_session_sync_roots
                  WHERE adapter = ?1 AND root_path = ?2",
@@ -2327,6 +2906,7 @@ fn retain_top_candidate(
 }
 
 #[inline]
+#[cfg(test)]
 fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0_f32;
     let mut s1 = 0.0_f32;
@@ -2506,106 +3086,342 @@ fn cosine_similarity_blob_opt(
     Some((dot * inv_norm).clamp(-1.0, 1.0))
 }
 
-fn score_cache(
+#[inline]
+fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
+    let mut acc0 = 0_i32;
+    let mut acc1 = 0_i32;
+    let mut acc2 = 0_i32;
+    let mut acc3 = 0_i32;
+    let mut acc4 = 0_i32;
+    let mut acc5 = 0_i32;
+    let mut acc6 = 0_i32;
+    let mut acc7 = 0_i32;
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        acc0 += i32::from(ac[0]) * i32::from(bc[0]);
+        acc1 += i32::from(ac[1]) * i32::from(bc[1]);
+        acc2 += i32::from(ac[2]) * i32::from(bc[2]);
+        acc3 += i32::from(ac[3]) * i32::from(bc[3]);
+        acc4 += i32::from(ac[4]) * i32::from(bc[4]);
+        acc5 += i32::from(ac[5]) * i32::from(bc[5]);
+        acc6 += i32::from(ac[6]) * i32::from(bc[6]);
+        acc7 += i32::from(ac[7]) * i32::from(bc[7]);
+    }
+    let mut total = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
+    for (&av, &bv) in a_rem.iter().zip(b_rem) {
+        total += i32::from(av) * i32::from(bv);
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+
+    let len = a.len().min(b.len());
+    let mut acc = _mm256_setzero_si256();
+    let mut i = 0_usize;
+
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= a.len()` and `b.len()`; `_mm_loadu_si128` allows unaligned reads.
+        let va8 = unsafe { _mm_loadu_si128(a.as_ptr().add(i).cast::<__m128i>()) };
+        let vb8 = unsafe { _mm_loadu_si128(b.as_ptr().add(i).cast::<__m128i>()) };
+        let va16 = _mm256_cvtepi8_epi16(va8);
+        let vb16 = _mm256_cvtepi8_epi16(vb8);
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va16, vb16));
+        i += 16;
+    }
+
+    let mut lanes = [0_i32; 8];
+    // SAFETY: `lanes` is a valid 8-element `i32` array (32 bytes); `_mm256_storeu_si256` allows unaligned writes.
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc) };
+    let mut total = lanes.iter().sum::<i32>();
+    while i < len {
+        total += i32::from(a[i]) * i32::from(b[i]);
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+
+    let len = a.len().min(b.len());
+    let mut acc = vdupq_n_s32(0);
+    let mut i = 0_usize;
+
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= a.len()` and `b.len()`.
+        let va8 = unsafe { vld1q_s8(a.as_ptr().add(i)) };
+        let vb8 = unsafe { vld1q_s8(b.as_ptr().add(i)) };
+        let lo = vmull_s8(vget_low_s8(va8), vget_low_s8(vb8));
+        let hi = vmull_s8(vget_high_s8(va8), vget_high_s8(vb8));
+        acc = vpadalq_s16(acc, lo);
+        acc = vpadalq_s16(acc, hi);
+        i += 16;
+    }
+
+    let mut total = vaddvq_s32(acc);
+    while i < len {
+        total += i32::from(a[i]) * i32::from(b[i]);
+        i += 1;
+    }
+    total
+}
+
+#[inline]
+fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime feature check confirmed AVX2 support.
+            return unsafe { dot_i8_avx2(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on AArch64.
+        return unsafe { dot_i8_neon(a, b) };
+    }
+    #[allow(unreachable_code)]
+    dot_i8_scalar(a, b)
+}
+
+struct QuantizedQuery {
+    values: Vec<i8>,
+    scale: f32,
+}
+
+fn score_cache_sq8(
     cache: &VectorIndexCache,
     norm_queries: &[Vec<f32>],
     targets: &[QueryViewTarget],
     query_is_nonzero: &[bool],
-    wing_id: Option<u32>,
-    room_id: Option<u32>,
-    retrieval_limit: usize,
+    wing_id: Option<u16>,
+    room_id: Option<u16>,
+    coarse_limit: usize,
 ) -> (Vec<BinaryHeap<Reverse<VectorCandidate>>>, usize, bool, bool) {
-    let total = cache.rowids.len();
-    let score_slice = |range: std::ops::Range<usize>| {
+    let dim = cache.dim;
+    let quantized_queries: Vec<QuantizedQuery> = norm_queries
+        .iter()
+        .zip(query_is_nonzero)
+        .map(|(q, &nonzero)| {
+            let mut values = vec![0_i8; dim];
+            let scale = if nonzero {
+                quantize_sq8_normalized(q, &mut values)
+            } else {
+                0.0
+            };
+            QuantizedQuery { values, scale }
+        })
+        .collect();
+
+    let slab_indices: Vec<usize> = match (wing_id, room_id) {
+        (Some(wid), Some(rid)) => cache
+            .wing_room_slab
+            .get(&(wid, rid))
+            .copied()
+            .into_iter()
+            .collect(),
+        (Some(wid), None) => cache
+            .wing_to_slabs
+            .get(wid as usize)
+            .cloned()
+            .unwrap_or_default(),
+        (None, Some(rid)) => cache
+            .room_to_slabs
+            .get(rid as usize)
+            .cloned()
+            .unwrap_or_default(),
+        (None, None) => (0..cache.slabs.len()).collect(),
+    };
+
+    if slab_indices.is_empty() {
+        let heaps = targets
+            .iter()
+            .map(|_| BinaryHeap::new())
+            .collect::<Vec<_>>();
+        return (heaps, 0, false, false);
+    }
+
+    let total_live: usize = slab_indices
+        .iter()
+        .map(|&idx| cache.slabs[idx].live_len())
+        .sum();
+
+    let score_chunk = |slab_slice: &[usize]| {
         let mut heaps = targets
             .iter()
-            .map(|_| BinaryHeap::with_capacity(retrieval_limit.saturating_add(1)))
+            .map(|_| BinaryHeap::with_capacity(coarse_limit.saturating_add(1)))
             .collect::<Vec<BinaryHeap<Reverse<VectorCandidate>>>>();
         let mut valid_rows = 0_usize;
         let mut has_code = false;
         let mut has_general = false;
-        let dim = cache.dim;
 
-        for idx in range {
-            if let Some(wid) = wing_id
-                && cache.wing_ids[idx] != wid
-            {
-                continue;
-            }
-            if let Some(rid) = room_id
-                && cache.room_ids[idx] != rid
-            {
-                continue;
-            }
-            let kind = content_kind_from_u8(cache.kinds[idx]);
-            valid_rows += 1;
-            if kind == ContentKind::Code {
-                has_code = true;
-            } else {
-                has_general = true;
-            }
-            let rowid = cache.rowids[idx];
-            let start = idx * dim;
-            let row_vec = &cache.vectors[start..start + dim];
-
-            for (((norm_query, target), &is_nonzero), heap) in norm_queries
-                .iter()
-                .zip(targets)
-                .zip(query_is_nonzero)
-                .zip(&mut heaps)
-            {
-                if !target.applies_to(kind) {
+        for &slab_idx in slab_slice {
+            let slab = &cache.slabs[slab_idx];
+            let row_count = slab.rowids.len();
+            for row_idx in 0..row_count {
+                let kind_byte = slab.kinds[row_idx];
+                if kind_byte == KIND_TOMBSTONE {
                     continue;
                 }
-                let similarity = if is_nonzero {
-                    dot_product(norm_query, row_vec).clamp(-1.0, 1.0)
+                let kind = content_kind_from_u8(kind_byte);
+                valid_rows += 1;
+                if kind == ContentKind::Code {
+                    has_code = true;
                 } else {
-                    0.0
-                };
-                retain_top_candidate(heap, VectorCandidate { rowid, similarity }, retrieval_limit);
+                    has_general = true;
+                }
+                let rowid = slab.rowids[row_idx];
+                let row_scale = slab.scales[row_idx];
+                let start = row_idx * dim;
+                let row_vec = &slab.vectors_i8[start..start + dim];
+
+                for (((qq, target), &is_nonzero), heap) in quantized_queries
+                    .iter()
+                    .zip(targets)
+                    .zip(query_is_nonzero)
+                    .zip(&mut heaps)
+                {
+                    if !target.applies_to(kind) {
+                        continue;
+                    }
+                    let similarity = if is_nonzero && row_scale > 0.0 && qq.scale > 0.0 {
+                        let dot = dot_i8(&qq.values, row_vec) as f32;
+                        (dot * qq.scale * row_scale).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    retain_top_candidate(heap, VectorCandidate { rowid, similarity }, coarse_limit);
+                }
             }
         }
         (heaps, valid_rows, has_code, has_general)
     };
 
-    if total < PARALLEL_CACHE_THRESHOLD {
-        return score_slice(0..total);
+    if total_live < PARALLEL_CACHE_THRESHOLD {
+        return score_chunk(&slab_indices);
     }
 
     let max_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .min(8)
-        .min((total / 1024).max(1));
+        .min((total_live / 1024).max(1));
     if max_threads <= 1 {
-        return score_slice(0..total);
+        return score_chunk(&slab_indices);
     }
 
-    let chunk_size = total.div_ceil(max_threads);
-    let partials = std::thread::scope(|scope| {
-        let handles = (0..max_threads)
-            .filter_map(|thread_idx| {
-                let start = thread_idx * chunk_size;
-                if start >= total {
-                    return None;
-                }
-                let end = (start + chunk_size).min(total);
-                Some(scope.spawn(move || score_slice(start..end)))
-            })
-            .collect::<Vec<_>>();
-        handles
-            .into_iter()
-            .filter_map(|handle| handle.join().ok())
-            .collect::<Vec<_>>()
-    });
+    // Split a single huge slab across threads directly, or distribute slabs across threads.
+    let partials = if slab_indices.len() == 1 {
+        let slab = &cache.slabs[slab_indices[0]];
+        let row_count = slab.rowids.len();
+        let chunk_rows = row_count.div_ceil(max_threads);
+        let q_ref = &quantized_queries;
+        std::thread::scope(|scope| {
+            let handles = (0..max_threads)
+                .filter_map(|thread_idx| {
+                    let start_row = thread_idx * chunk_rows;
+                    if start_row >= row_count {
+                        return None;
+                    }
+                    let end_row = (start_row + chunk_rows).min(row_count);
+                    Some(scope.spawn(move || {
+                        let mut heaps = targets
+                            .iter()
+                            .map(|_| BinaryHeap::with_capacity(coarse_limit.saturating_add(1)))
+                            .collect::<Vec<BinaryHeap<Reverse<VectorCandidate>>>>();
+                        let mut valid_rows = 0_usize;
+                        let mut has_code = false;
+                        let mut has_general = false;
+                        for row_idx in start_row..end_row {
+                            let kind_byte = slab.kinds[row_idx];
+                            if kind_byte == KIND_TOMBSTONE {
+                                continue;
+                            }
+                            let kind = content_kind_from_u8(kind_byte);
+                            valid_rows += 1;
+                            if kind == ContentKind::Code {
+                                has_code = true;
+                            } else {
+                                has_general = true;
+                            }
+                            let rowid = slab.rowids[row_idx];
+                            let row_scale = slab.scales[row_idx];
+                            let start = row_idx * dim;
+                            let row_vec = &slab.vectors_i8[start..start + dim];
+                            for (((qq, target), &is_nonzero), heap) in q_ref
+                                .iter()
+                                .zip(targets)
+                                .zip(query_is_nonzero)
+                                .zip(&mut heaps)
+                            {
+                                if !target.applies_to(kind) {
+                                    continue;
+                                }
+                                let similarity = if is_nonzero && row_scale > 0.0 && qq.scale > 0.0
+                                {
+                                    let dot = dot_i8(&qq.values, row_vec) as f32;
+                                    (dot * qq.scale * row_scale).clamp(-1.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                retain_top_candidate(
+                                    heap,
+                                    VectorCandidate { rowid, similarity },
+                                    coarse_limit,
+                                );
+                            }
+                        }
+                        (heaps, valid_rows, has_code, has_general)
+                    }))
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect::<Vec<_>>()
+        })
+    } else {
+        // Greedy load-balanced assignment of slabs to threads by live row count.
+        let mut sorted = slab_indices.clone();
+        sorted.sort_by_key(|&idx| Reverse(cache.slabs[idx].live_len()));
+        let mut buckets: Vec<Vec<usize>> = (0..max_threads).map(|_| Vec::new()).collect();
+        let mut loads = vec![0_usize; max_threads];
+        for slab_idx in sorted {
+            let best = loads
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &load)| load)
+                .map_or(0, |(i, _)| i);
+            loads[best] += cache.slabs[slab_idx].live_len();
+            buckets[best].push(slab_idx);
+        }
+        buckets.retain(|b| !b.is_empty());
+
+        std::thread::scope(|scope| {
+            let handles = buckets
+                .iter()
+                .map(|bucket| scope.spawn(|| score_chunk(bucket)))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect::<Vec<_>>()
+        })
+    };
 
     if partials.is_empty() {
-        return score_slice(0..total);
+        return score_chunk(&slab_indices);
     }
 
     let mut merged_heaps = targets
         .iter()
-        .map(|_| BinaryHeap::with_capacity(retrieval_limit.saturating_add(1)))
+        .map(|_| BinaryHeap::with_capacity(coarse_limit.saturating_add(1)))
         .collect::<Vec<BinaryHeap<Reverse<VectorCandidate>>>>();
     let mut valid_rows = 0_usize;
     let mut has_code = false;
@@ -2616,7 +3432,7 @@ fn score_cache(
         has_general |= general;
         for (merged, partial) in merged_heaps.iter_mut().zip(heaps) {
             for Reverse(candidate) in partial {
-                retain_top_candidate(merged, candidate, retrieval_limit);
+                retain_top_candidate(merged, candidate, coarse_limit);
             }
         }
     }
@@ -2801,7 +3617,7 @@ fn query_embedding_views(query: &str) -> Vec<QueryView> {
         0.65,
     );
 
-    if !concepts.is_empty() {
+    if concepts.len() >= 2 {
         let mut concept_terms = concepts.clone();
         concept_terms.extend(
             concepts
@@ -2895,8 +3711,8 @@ struct RankedRowids {
 enum FtsEligibility<'a> {
     Cached {
         cache: &'a VectorIndexCache,
-        wing_id: Option<u32>,
-        room_id: Option<u32>,
+        wing_id: Option<u16>,
+        room_id: Option<u16>,
         has_code: bool,
         has_general: bool,
     },
@@ -2997,12 +3813,8 @@ fn fts_ranked_candidates_with_eligibility(
                     room_id,
                     ..
                 } => {
-                    if let Some(idx) = cache.lookup_index(rowid)
-                        && wing_id.is_none_or(|wid| cache.wing_ids[idx] == wid)
-                        && room_id.is_none_or(|rid| cache.room_ids[idx] == rid)
-                        && view
-                            .target
-                            .applies_to(content_kind_from_u8(cache.kinds[idx]))
+                    if let Some(kind_byte) = cache.lookup_kind(rowid, *wing_id, *room_id)
+                        && view.target.applies_to(content_kind_from_u8(kind_byte))
                     {
                         rowids.push(rowid);
                         if rowids.len() == limit {
@@ -3149,7 +3961,7 @@ fn fts_query_views(query: &str) -> Vec<QueryView> {
     }
 
     let concepts = semantic_concept_tokens(&tokens);
-    if !concepts.is_empty() {
+    if concepts.len() >= 2 {
         let mut terms = concepts
             .iter()
             .map(|token| format!("{token}*"))
@@ -3257,28 +4069,30 @@ impl RerankContext {
     fn new(query: &SearchQuery) -> Self {
         let query_tokens = identifier_tokens(&query.query);
         let mut code_tokens = query_tokens.clone();
-        let concepts = if code_tokens.len() >= 2 {
-            semantic_concept_tokens(&code_tokens)
-        } else {
-            Vec::new()
+        let concepts = semantic_concept_tokens(&code_tokens);
+        if concepts.len() >= 2 {
+            for concept in &concepts {
+                if !code_tokens.contains(concept) {
+                    code_tokens.push(concept.clone());
+                }
+            }
+        }
+        let mut variants = Vec::new();
+        let mut variant_is_compound = Vec::new();
+        let mut push_variants = |items: Vec<(String, bool)>| {
+            for (variant, is_compound) in items {
+                if let Some(pos) = variants.iter().position(|existing| existing == &variant) {
+                    variant_is_compound[pos] |= is_compound;
+                } else {
+                    variants.push(variant);
+                    variant_is_compound.push(is_compound);
+                }
+            }
         };
-        for concept in &concepts {
-            if !code_tokens.contains(concept) {
-                code_tokens.push(concept.clone());
-            }
+        push_variants(identifier_variants_with_compound(&query_tokens));
+        if concepts.len() >= 2 {
+            push_variants(identifier_variants_with_compound(&concepts));
         }
-        let mut variants = identifier_variants(&query_tokens);
-        for variant in identifier_variants(&concepts) {
-            if !variants.contains(&variant) {
-                variants.push(variant);
-            }
-        }
-        let variant_is_compound = variants
-            .iter()
-            .map(|variant| {
-                variant.len() >= 6 && !variant.chars().any(|ch| matches!(ch, ' ' | '_' | '-'))
-            })
-            .collect();
         let core_tokens = general_query_tokens(&query_tokens);
         let core_bigrams = core_tokens
             .windows(2)
@@ -3345,28 +4159,42 @@ fn normalize_relevance_scores(hits: &mut [SearchHit]) {
 fn boosted_code_score(hit: &SearchHit, context: &RerankContext) -> f32 {
     let mut score = hit.relevance;
     let content = hit.drawer.content.to_ascii_lowercase();
-    let source_file = hit
+    let source_file_raw = hit
         .drawer
         .metadata
         .source_file
         .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+        .unwrap_or_default();
+    let source_file = source_file_raw.to_ascii_lowercase();
+    let file_name_raw = source_file_raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(source_file_raw);
     let file_name = source_file
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(source_file.as_str());
 
+    let content_tokens = identifier_tokens(&hit.drawer.content)
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let path_tokens = identifier_tokens(source_file_raw)
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let file_name_tokens = identifier_tokens(file_name_raw)
+        .into_iter()
+        .collect::<HashSet<_>>();
+
     if context
         .variants
         .iter()
-        .any(|variant| file_name.contains(variant))
+        .any(|variant| variant_matches(variant, file_name, &file_name_tokens))
     {
         score += 0.9;
     } else if context
         .variants
         .iter()
-        .any(|variant| source_file.contains(variant))
+        .any(|variant| variant_matches(variant, &source_file, &path_tokens))
     {
         score += 0.6;
     }
@@ -3374,7 +4202,7 @@ fn boosted_code_score(hit: &SearchHit, context: &RerankContext) -> f32 {
     if context
         .variants
         .iter()
-        .any(|variant| content.contains(variant))
+        .any(|variant| variant_matches(variant, &content, &content_tokens))
     {
         score += 0.45;
     }
@@ -3386,13 +4214,6 @@ fn boosted_code_score(hit: &SearchHit, context: &RerankContext) -> f32 {
     {
         score += 0.2;
     }
-
-    let content_tokens = identifier_tokens(&hit.drawer.content)
-        .into_iter()
-        .collect::<HashSet<_>>();
-    let path_tokens = identifier_tokens(&source_file)
-        .into_iter()
-        .collect::<HashSet<_>>();
     let content_matches = context
         .code_tokens
         .iter()
@@ -3452,15 +4273,17 @@ fn boosted_general_score(hit: &SearchHit, context: &RerankContext) -> f32 {
         score += 0.08;
     }
 
-    if hit.drawer.metadata.content_kind == ContentKind::Documentation {
+    if matches!(
+        hit.drawer.metadata.content_kind,
+        ContentKind::Documentation | ContentKind::Prose
+    ) {
         let source = hit
             .drawer
             .metadata
             .source_file
             .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let source_tokens = identifier_tokens(&source)
+            .unwrap_or_default();
+        let source_tokens = identifier_tokens(source)
             .into_iter()
             .collect::<HashSet<_>>();
         let source_overlap = context
@@ -3658,30 +4481,55 @@ fn identifier_tokens(text: &str) -> Vec<String> {
         .collect::<Vec<_>>()
 }
 
-fn identifier_variants(tokens: &[String]) -> Vec<String> {
+fn variant_matches(variant: &str, text: &str, tokens: &HashSet<String>) -> bool {
+    if variant.len() < 4 && !variant.chars().any(|ch| matches!(ch, ' ' | '_' | '-')) {
+        tokens.contains(variant)
+    } else {
+        text.contains(variant)
+    }
+}
+
+fn identifier_variants_with_compound(tokens: &[String]) -> Vec<(String, bool)> {
     if tokens.is_empty() {
         return Vec::new();
     }
 
-    let mut variants = Vec::new();
+    let mut variants: Vec<(String, bool)> = Vec::new();
     let max_width = tokens.len().min(3);
     let min_width = if tokens.len() == 1 { 1 } else { 2 };
     for width in min_width..=max_width {
         for window in tokens.windows(width) {
-            for variant in [
-                window.join(" "),
-                window.join("_"),
-                window.join("-"),
-                window.join(""),
+            for (variant, is_joined) in [
+                (window.join(" "), false),
+                (window.join("_"), false),
+                (window.join("-"), false),
+                (window.join(""), width >= 2),
             ] {
-                if !variant.is_empty() && !variants.contains(&variant) {
-                    variants.push(variant);
+                if variant.is_empty() {
+                    continue;
+                }
+                let is_compound = is_joined && variant.len() >= 6;
+                if let Some((_, existing_compound)) = variants
+                    .iter_mut()
+                    .find(|(existing, _)| existing == &variant)
+                {
+                    *existing_compound |= is_compound;
+                } else {
+                    variants.push((variant, is_compound));
                 }
             }
         }
     }
 
     variants
+}
+
+#[cfg(test)]
+fn identifier_variants(tokens: &[String]) -> Vec<String> {
+    identifier_variants_with_compound(tokens)
+        .into_iter()
+        .map(|(variant, _)| variant)
+        .collect()
 }
 
 fn is_stopword(token: &str) -> bool {
@@ -3807,10 +4655,11 @@ mod tests {
     use super::{
         AgentSessionCheckpoint, AgentSessionCommit, AgentSessionStore,
         CURRENT_EMBEDDING_REPRESENTATION, ContentKind, Drawer, DrawerMetadata,
-        EMBEDDING_REPRESENTATION_KEY, MemoryStore, SearchHit, SearchQuery, SqliteMemoryStore,
-        embedding_input, fts_ranked_candidates, identifier_tokens, identifier_variants,
-        rerank_search_hits, stored_embedding_model, stored_embedding_representation,
-        temporal_target_date,
+        EMBEDDING_REPRESENTATION_KEY, MemoryStore, QueryViewTarget, RerankContext, SearchHit,
+        SearchQuery, SqliteMemoryStore, embedding_input, fts_query_views, fts_ranked_candidates,
+        identifier_tokens, identifier_variants, identifier_variants_with_compound,
+        query_embedding_views, rerank_search_hits, stored_embedding_model,
+        stored_embedding_representation, temporal_target_date,
     };
 
     fn drawer(id: &str, content: &str, wing: &str, room: &str) -> Drawer {
@@ -5040,6 +5889,325 @@ mod tests {
         assert_eq!(hits[0].drawer.id, "code");
     }
 
+    #[test]
+    fn reranker_does_not_promote_unrelated_single_concept_code_over_prose() {
+        let query = SearchQuery::new("ubicloud workflow CI release build targets");
+        let mut hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "unrelated_code".to_owned(),
+                    content:
+                        "export async function createWedding(data) { return db.create(data); }"
+                            .to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "weddings".to_owned(),
+                        source_file: Some("src/api/wedding.create.ts".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.72,
+                relevance: 0.72,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "release_prose".to_owned(),
+                    content:
+                        "Ubicloud workflow configures CI release build targets for all platforms."
+                            .to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Prose,
+                        wing: "mempalace-rs".to_owned(),
+                        room: "docs".to_owned(),
+                        source_file: Some(".github/workflows/github-release.yml".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.70,
+                relevance: 0.70,
+            },
+        ];
+
+        rerank_search_hits(&mut hits, &query);
+        assert_eq!(hits[0].drawer.id, "release_prose");
+
+        // Prose drawers also receive source_file overlap (e.g. .yml workflows).
+        let mut prose_hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "generic_path".to_owned(),
+                    content: "notes".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Prose,
+                        wing: "mempalace-rs".to_owned(),
+                        room: "docs".to_owned(),
+                        source_file: Some("notes/misc.yml".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.80,
+                relevance: 0.80,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "matching_path".to_owned(),
+                    content: "notes".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Prose,
+                        wing: "mempalace-rs".to_owned(),
+                        room: "docs".to_owned(),
+                        source_file: Some(".github/workflows/github-release.yml".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.78,
+                relevance: 0.78,
+            },
+        ];
+
+        rerank_search_hits(
+            &mut prose_hits,
+            &SearchQuery::new("github release workflow"),
+        );
+        assert_eq!(prose_hits[0].drawer.id, "matching_path");
+    }
+
+    #[test]
+    fn single_concept_query_does_not_emit_bare_concept_views_or_compound_variants() {
+        let query_text = "ubicloud workflow CI release build targets";
+        let emb_views = query_embedding_views(query_text);
+        assert!(
+            emb_views
+                .iter()
+                .all(|v| !(v.target == QueryViewTarget::Code && v.text == "create")),
+            "unexpected bare concept embedding view: {emb_views:?}"
+        );
+
+        let fts_views = fts_query_views(query_text);
+        assert!(
+            fts_views
+                .iter()
+                .all(|v| !(v.target == QueryViewTarget::Code && v.text == "create*")),
+            "unexpected bare concept FTS view: {fts_views:?}"
+        );
+
+        let context = RerankContext::new(&SearchQuery::new(query_text));
+        assert!(
+            !context.code_tokens.iter().any(|t| t == "create"),
+            "unexpected bare concept in code_tokens: {:?}",
+            context.code_tokens
+        );
+        assert!(
+            !context.variants.iter().any(|v| v == "create"),
+            "unexpected bare concept variant: {:?}",
+            context.variants
+        );
+        assert!(
+            context
+                .variants
+                .iter()
+                .zip(&context.variant_is_compound)
+                .all(|(variant, &is_compound)| {
+                    if variant.contains([' ', '_', '-']) {
+                        !is_compound
+                    } else {
+                        is_compound
+                            == (variant.len() >= 6
+                                && !identifier_tokens(query_text).contains(variant))
+                    }
+                }),
+            "unexpected compound flags: {:?}",
+            context
+                .variants
+                .iter()
+                .zip(&context.variant_is_compound)
+                .collect::<Vec<_>>()
+        );
+
+        let single_player = identifier_variants_with_compound(&["player".to_owned()]);
+        assert_eq!(single_player, vec![("player".to_owned(), false)]);
+
+        let single_create_ctx = RerankContext::new(&SearchQuery::new("create"));
+        assert_eq!(single_create_ctx.variants, vec!["create".to_owned()]);
+        assert_eq!(single_create_ctx.variant_is_compound, vec![false]);
+
+        let single_player_fts = fts_query_views("player");
+        assert!(
+            single_player_fts
+                .iter()
+                .all(|v| v.target != QueryViewTarget::Code)
+        );
+        let single_player_emb = query_embedding_views("player");
+        assert!(
+            single_player_emb
+                .iter()
+                .all(|v| v.target != QueryViewTarget::Code)
+        );
+
+        // Two-concept queries still emit the compound concept view and compound flag.
+        let two_concepts =
+            identifier_variants_with_compound(&["first".to_owned(), "join".to_owned()]);
+        assert!(two_concepts.contains(&("firstjoin".to_owned(), true)));
+        assert!(two_concepts.contains(&("first_join".to_owned(), false)));
+        let two_concept_emb = query_embedding_views("first player login");
+        assert!(
+            two_concept_emb
+                .iter()
+                .any(|v| v.target == QueryViewTarget::Code && v.text.contains("playerjoin"))
+        );
+        let two_concept_fts = fts_query_views("first player login");
+        assert!(
+            two_concept_fts
+                .iter()
+                .any(|v| v.target == QueryViewTarget::Code && v.text.contains("playerjoin*"))
+        );
+    }
+
+    #[test]
+    fn short_single_token_query_does_not_substring_match_unrelated_code_identifiers() {
+        let query = SearchQuery::new("ci");
+        let mut hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "decision".to_owned(),
+                    content: "fn decide() { let special = true; }".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/decision.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.80,
+                relevance: 0.80,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "ci_file".to_owned(),
+                    content: "fn check_pipeline() { let ok = true; }".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/ci.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.75,
+                relevance: 0.75,
+            },
+        ];
+
+        rerank_search_hits(&mut hits, &query);
+        assert_eq!(hits[0].drawer.id, "ci_file");
+
+        // Also verify short token substring in content does not trigger the +0.45 boost.
+        let mut content_hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "special_only".to_owned(),
+                    content: "let special_flag = 1;".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/flags.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.80,
+                relevance: 0.80,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "ci_token".to_owned(),
+                    content: "let ci_enabled = 1;".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/pipeline.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.75,
+                relevance: 0.75,
+            },
+        ];
+
+        rerank_search_hits(&mut content_hits, &query);
+        assert_eq!(content_hits[0].drawer.id, "ci_token");
+
+        // CamelCase filenames preserve word boundaries when matching short tokens.
+        let mut camel_hits = vec![
+            SearchHit {
+                drawer: Drawer {
+                    id: "decision_camel".to_owned(),
+                    content: "fn decide() {}".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/DecisionMaker.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.80,
+                relevance: 0.80,
+            },
+            SearchHit {
+                drawer: Drawer {
+                    id: "ci_camel".to_owned(),
+                    content: "fn run() {}".to_owned(),
+                    retrieval_text: None,
+                    metadata: DrawerMetadata {
+                        content_kind: ContentKind::Code,
+                        wing: "app".to_owned(),
+                        room: "src".to_owned(),
+                        source_file: Some("src/CiWorkflow.rs".to_owned()),
+                        chunk_index: 0,
+                        added_by: "test".to_owned(),
+                        filed_at: None,
+                    },
+                },
+                score: 0.75,
+                relevance: 0.75,
+            },
+        ];
+
+        rerank_search_hits(&mut camel_hits, &query);
+        assert_eq!(camel_hits[0].drawer.id, "ci_camel");
+    }
+
     #[tokio::test]
     async fn mixed_dimension_search_health_and_surgical_remine() {
         let tmp = tempdir().unwrap();
@@ -5463,5 +6631,233 @@ mod tests {
         let (zero, total_zero) = store.diary_drawers("w1", 0).await.unwrap();
         assert_eq!(total_zero, 3);
         assert!(zero.is_empty());
+    }
+
+    #[test]
+    fn sq8_simd_matches_scalar_across_edge_dimensions() {
+        for dim in [1, 7, 15, 16, 31, 32, 256, 512, 513] {
+            let a = (0..dim)
+                .map(|i| (((i * 37 + 13) % 255) - 127) as i8)
+                .collect::<Vec<_>>();
+            let b = (0..dim)
+                .map(|i| (((i * 53 + 29) % 255) - 127) as i8)
+                .collect::<Vec<_>>();
+            let expected = super::dot_i8_scalar(&a, &b);
+            let actual = super::dot_i8(&a, &b);
+            assert_eq!(actual, expected, "dim {dim}: dot_i8 mismatch");
+        }
+        // Extreme values (-127 * -127 and 127 * -127) must match bit-for-bit without overflow.
+        let pos = vec![127_i8; 256];
+        let neg = vec![-127_i8; 256];
+        assert_eq!(super::dot_i8(&pos, &pos), super::dot_i8_scalar(&pos, &pos));
+        assert_eq!(super::dot_i8(&pos, &neg), super::dot_i8_scalar(&pos, &neg));
+        assert_eq!(super::dot_i8(&neg, &neg), super::dot_i8_scalar(&neg, &neg));
+    }
+
+    #[tokio::test]
+    async fn incremental_mutation_sync_updates_sq8_cache_in_place() {
+        let tmp = tempdir().unwrap();
+        let store_a = SqliteMemoryStore::new_for_tests(tmp.path()).with_vector_cache(true);
+        let store_b = SqliteMemoryStore::new_for_tests(tmp.path());
+
+        store_a
+            .add_drawers(vec![
+                drawer("d1", "quantum flux capacitor", "sci", "physics"),
+                drawer("d2", "rust async tokio executor", "code", "runtime"),
+            ])
+            .await
+            .unwrap();
+
+        let hits = store_a
+            .search(SearchQuery::new("quantum flux"))
+            .await
+            .unwrap();
+        assert_eq!(hits[0].drawer.id, "d1");
+        let seq_after_init = store_a
+            .vector_cache
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .last_mutation_seq;
+        assert!(seq_after_init >= 2);
+
+        // External insert via store_b should apply incrementally without resetting last_mutation_seq.
+        store_b
+            .add_drawer(drawer("d3", "orbital reentry shield", "aero", "thermal"))
+            .await
+            .unwrap();
+        let hits = store_a
+            .search(SearchQuery::new("orbital reentry shield"))
+            .await
+            .unwrap();
+        assert_eq!(hits[0].drawer.id, "d3");
+        {
+            let guard = store_a.vector_cache.read().unwrap();
+            let cache = guard.as_ref().unwrap();
+            assert_eq!(cache.live_rows, 3);
+            assert_eq!(cache.last_mutation_seq, seq_after_init + 1);
+            assert!(
+                super::VectorIndexCache::estimate_bytes(1_000_000, 256).unwrap()
+                    <= 256 * 1024 * 1024 + 16 * 1024 * 1024
+            );
+        }
+
+        // In-place move to a new wing/room updates slab membership cleanly.
+        store_b
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE drawers SET wing = 'mission', room = 'entry' WHERE id = 'd3'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut q = SearchQuery::new("orbital reentry shield");
+        q.wing = Some("mission".to_owned());
+        q.room = Some("entry".to_owned());
+        let moved = store_a.search(q).await.unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].drawer.id, "d3");
+
+        // Old wing should no longer match d3.
+        let mut q_old = SearchQuery::new("orbital reentry shield");
+        q_old.wing = Some("aero".to_owned());
+        assert!(store_a.search(q_old).await.unwrap().is_empty());
+
+        // Delete removes d3 logically via tombstone.
+        assert!(store_a.delete_drawer("d3").await.unwrap());
+        let hits = store_a
+            .search(SearchQuery::new("orbital reentry shield"))
+            .await
+            .unwrap();
+        assert!(hits.iter().all(|h| h.drawer.id != "d3"));
+        assert_eq!(store_a.health().await.unwrap().vector_cache_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_wal_readers_operate_alongside_writer() {
+        let tmp = tempdir().unwrap();
+        let store = SqliteMemoryStore::new_for_tests(tmp.path()).with_vector_cache(true);
+        store
+            .add_drawer(drawer("seed", "wal reader pool seed", "sys", "db"))
+            .await
+            .unwrap();
+
+        let writer = store.clone();
+        let reader_a = store.clone();
+        let reader_b = store.clone();
+        let write_task = tokio::spawn(async move {
+            for i in 0..20 {
+                writer
+                    .add_drawer(drawer(
+                        &format!("w_{i}"),
+                        &format!("writer payload {i}"),
+                        "sys",
+                        "db",
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+        let read_a = tokio::spawn(async move {
+            for _ in 0..20 {
+                let status = reader_a.status().await.unwrap();
+                assert!(status.total_drawers >= 1);
+                let health = reader_a.health().await.unwrap();
+                assert_eq!(health.mismatched_embedding_rows, 0);
+            }
+        });
+        let read_b = tokio::spawn(async move {
+            for _ in 0..10 {
+                let hits = reader_b
+                    .search(SearchQuery::new("wal reader pool"))
+                    .await
+                    .unwrap();
+                assert!(!hits.is_empty());
+            }
+        });
+        let (w, a, b) = tokio::join!(write_task, read_a, read_b);
+        w.unwrap();
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(store.status().await.unwrap().total_drawers, 21);
+    }
+
+    #[test]
+    #[ignore = "synthetic 1M-row SQ8 benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_1m_sq8_stage1_scan() {
+        let dim = 256_usize;
+        let slabs_count = 16_usize;
+        let per_slab = 62_500_usize; // 1,000,000 total rows
+        let total = slabs_count * per_slab;
+        let mut slabs = Vec::with_capacity(slabs_count);
+        let mut wing_room_slab = std::collections::HashMap::new();
+        let mut wing_to_slabs = vec![Vec::new(); 4];
+        let mut room_to_slabs = vec![Vec::new(); 4];
+
+        let base_row = (0..dim)
+            .map(|i| (((i * 37 + 13) % 255) as i32 - 127) as i8)
+            .collect::<Vec<_>>();
+        for s in 0..slabs_count {
+            let wid = (s / 4) as u16;
+            let rid = (s % 4) as u16;
+            let mut slab = super::RoomSlab::new();
+            slab.vectors_i8 = Vec::with_capacity(per_slab * dim);
+            slab.scales = vec![1.0_f32 / 127.0; per_slab];
+            slab.rowids = ((s * per_slab) as i64..((s + 1) * per_slab) as i64).collect();
+            slab.kinds = vec![0_u8; per_slab];
+            for _ in 0..per_slab {
+                slab.vectors_i8.extend_from_slice(&base_row);
+            }
+            let idx = slabs.len();
+            slabs.push(slab);
+            wing_to_slabs[wid as usize].push(idx);
+            room_to_slabs[rid as usize].push(idx);
+            wing_room_slab.insert((wid, rid), idx);
+        }
+
+        let cache = super::VectorIndexCache {
+            data_version: 1,
+            write_epoch: 0,
+            last_mutation_seq: 0,
+            dim,
+            slabs,
+            wings: (0..4).map(|i| format!("w{i}")).collect(),
+            rooms: (0..4).map(|i| format!("r{i}")).collect(),
+            wing_map: (0..4).map(|i| (format!("w{i}"), i as u16)).collect(),
+            room_map: (0..4).map(|i| (format!("r{i}"), i as u16)).collect(),
+            wing_to_slabs,
+            room_to_slabs,
+            wing_room_slab,
+            live_rows: total,
+            mismatched_rows: 0,
+            mismatched_rowids: std::collections::HashSet::new(),
+        };
+        let q = vec![super::normalize_vector(
+            (0..dim).map(|i| (i as f32).sin()).collect(),
+        )];
+        let targets = [super::QueryViewTarget::All];
+        let nonzero = [true];
+        let est_mb =
+            super::VectorIndexCache::estimate_bytes(total, dim).unwrap() as f64 / (1024.0 * 1024.0);
+
+        let sw = std::time::Instant::now();
+        let (heaps, valid, _, _) =
+            super::score_cache_sq8(&cache, &q, &targets, &nonzero, None, None, 1536);
+        let unfiltered_ms = sw.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(valid, total);
+        assert_eq!(heaps[0].len(), 1536);
+
+        let sw_f = std::time::Instant::now();
+        let (heaps_f, valid_f, _, _) =
+            super::score_cache_sq8(&cache, &q, &targets, &nonzero, Some(0), Some(0), 1536);
+        let filtered_ms = sw_f.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(valid_f, per_slab);
+        assert_eq!(heaps_f[0].len(), 1536);
+
+        println!(
+            "1M x 256 SQ8 estimated={est_mb:.1} MiB | unfiltered_scan={unfiltered_ms:.2} ms | filtered_slab(62.5k)={filtered_ms:.2} ms"
+        );
     }
 }
