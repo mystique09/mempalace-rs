@@ -46,28 +46,48 @@ The Rust CLI surface is intentionally smaller than the Python package. Do not do
 
 ## Verification
 
+### Local Dev Builds (`forge`)
+
+Use [`forge`](https://github.com/0xtlt/forge) (or `just` / `nu tools/local_dev.nu forge ...`) for all local development `build`, `check`, `test`, `clippy`, and `run` commands. `tools/local_dev.nu` and the `just` dev recipes automatically set `CARGO_INCREMENTAL=1`, `CARGO_PROFILE_DEV_DEBUG=0`, and `FORGE_EXPERIMENTAL_WINDOWS=1` on Windows (falling back to plain `cargo` only when `forge` is unavailable).
+
+- Keep the Forge store on the same filesystem as your worktrees so copy-on-write reflinks stay enabled (for example, `forge store config set F:\.forge-store`).
+- Cap the shared store so Forge garbage-collects old units automatically: `forge store config set --max-size 20G`.
+- Keep CI workflows, shipped `--release` builds, and non-build Cargo subcommands (`cargo fmt`, `cargo rail`) on standard `cargo` (LLVM).
+
 Run the narrowest useful check for the code you touched. Common commands:
 
 ```bash
 cargo fmt --all
-cargo check --workspace
-cargo test --workspace
-cargo test -p mempalace-core
-cargo test -p mempalace-store
-cargo run --bin mempalace-rs -- --help
+forge check --locked --workspace --all-targets
+forge clippy --locked --workspace --all-targets -- -D warnings
+forge test --locked --workspace
+forge test --locked -p mempalace-core
+forge test --locked -p mempalace-store
+forge run --locked --bin mempalace-rs -- --help
 ```
 
+Or use the matching `just` recipes (`just check`, `just clippy`, `just test`, `just test-fast`, `just run --help`, `just verify`, `just build-release`).
+
 For CLI changes, verify the relevant `--help` output. For mining, config, AAAK, or storage changes, prefer the crate-level tests in the crate you modified.
+
+Formal verification commands:
+
+```bash
+spock fmt --check spec/
+spock lint spec/
+spock check
+forge test --locked --workspace --test 'spock_*'
+```
 
 ## Implementation Notes
 
 - `init` can run an interactive onboarding flow unless `--no-onboarding` is passed. That flow writes config, people maps, critical facts, and AAAK entity files under `~/.mempalace/`.
 - `mine` skips common build and cache directories, skips noisy data files by default, uses the first project path segment as the room, and deduplicates by `source_file`.
 - `search` can infer the wing from an explicit scope path or from the current working directory when it looks like a project root.
-- Search streams exact cosine comparisons through a bounded top-k heap and fuses them with an independent FTS5 ranking; do not reintroduce a process-local vector index.
+- Search computes exact cosine comparisons against normalized vectors (via the bounded warm in-memory vector cache enabled in `mempalace-mcp`, capped by `MEMPALACE_VECTOR_CACHE_MAX_MB` defaulting to 256 MiB, or via streaming SQLite scan in single-shot CLI commands) and fuses them with an independent FTS5 ranking; do not introduce an approximate HNSW vector index.
 - Rust mining uses Tree-sitter structural chunks and stores enriched embedding text separately from verbatim drawer content. Other code uses line-aligned chunks; non-code keeps the text chunker.
 - The default embedding model is `minishlab/potion-code-16M-v2`. Stored model metadata must match the configured model; use a full `remine` to change it.
-- `remine` recomputes vectors for existing drawers but does not rechunk files. Delete and mine a wing again when adopting new structural chunking behavior.
+- `remine` recomputes vectors for existing drawers but does not rechunk files. Delete and mine a wing again when adopting new structural chunking behavior. Use `remine --mismatched` to surgically re-embed only rows whose stored embedding blob byte length mismatches the model dimension (and `remine --dry-run` to inspect health/counts without writing).
 - Agent-session synchronization is opt-in in global config. Run the manual first backfill for each canonical source root before relying on MCP background polling; unchanged JSONL files are skipped, active files resume from complete-line checkpoints, large files are committed in bounded batches, and raw Codex/Claude logs must not be sent through the generic miner.
 - `compress` is lossy. Keep the docs and code comments explicit about that.
 - The knowledge graph exists in Rust as a library and MCP tool set even though there are no Rust CLI subcommands for it yet.

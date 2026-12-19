@@ -34,6 +34,9 @@ pub enum MempalaceError {
     #[error("lock poisoned: {0}")]
     LockPoisoned(&'static str),
 
+    #[error("blocking task failed: {0}")]
+    TaskJoin(String),
+
     #[error("path does not have a parent: {0}")]
     MissingParent(PathBuf),
 }

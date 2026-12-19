@@ -3,6 +3,10 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::UNIX_EPOCH,
 };
 
@@ -112,6 +116,15 @@ pub trait AgentSessionStore: Send + Sync {
 
     async fn commit_agent_session_sync(&self, commit: AgentSessionCommit) -> Result<usize>;
 
+    async fn commit_agent_session_sync_fenced(
+        &self,
+        commit: AgentSessionCommit,
+        _lease_owner: Option<&str>,
+        _now_ms: i64,
+    ) -> Result<usize> {
+        self.commit_agent_session_sync(commit).await
+    }
+
     async fn try_acquire_agent_session_lease(
         &self,
         owner: &str,
@@ -171,7 +184,7 @@ pub async fn sync_agent_sessions<S: AgentSessionStore + ?Sized>(
     config: &AgentSessionsConfig,
     options: AgentSessionSyncOptions,
 ) -> Result<AgentSessionSyncReport> {
-    sync_agent_sessions_inner(store, config, options, false).await
+    sync_agent_sessions_inner(store, config, options, false, None).await
 }
 
 pub async fn sync_agent_sessions_with_progress<S: AgentSessionStore + ?Sized>(
@@ -179,7 +192,20 @@ pub async fn sync_agent_sessions_with_progress<S: AgentSessionStore + ?Sized>(
     config: &AgentSessionsConfig,
     options: AgentSessionSyncOptions,
 ) -> Result<AgentSessionSyncReport> {
-    sync_agent_sessions_inner(store, config, options, true).await
+    sync_agent_sessions_inner(store, config, options, true, None).await
+}
+
+pub async fn sync_agent_sessions_cancellable<S: AgentSessionStore + ?Sized>(
+    store: &S,
+    config: &AgentSessionsConfig,
+    options: AgentSessionSyncOptions,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<AgentSessionSyncReport> {
+    sync_agent_sessions_inner(store, config, options, false, cancel).await
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 async fn sync_agent_sessions_inner<S: AgentSessionStore + ?Sized>(
@@ -187,10 +213,11 @@ async fn sync_agent_sessions_inner<S: AgentSessionStore + ?Sized>(
     config: &AgentSessionsConfig,
     options: AgentSessionSyncOptions,
     log_progress: bool,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<AgentSessionSyncReport> {
     let has_codex = options.selection.includes_codex() && config.sources.codex.enabled;
     let has_claude = options.selection.includes_claude() && config.sources.claude.enabled;
-    if !has_codex && !has_claude {
+    if (!has_codex && !has_claude) || is_cancelled(cancel.as_deref()) {
         return Ok(AgentSessionSyncReport::default());
     }
 
@@ -208,7 +235,15 @@ async fn sync_agent_sessions_inner<S: AgentSessionStore + ?Sized>(
         }
     }
 
-    let result = sync_enabled_sources(store, config, options, &owner, log_progress).await;
+    let result = sync_enabled_sources(
+        store,
+        config,
+        options,
+        &owner,
+        log_progress,
+        cancel.as_deref(),
+    )
+    .await;
     if !options.dry_run {
         let release = store.release_agent_session_lease(&owner).await;
         if result.is_ok() {
@@ -224,8 +259,13 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
     options: AgentSessionSyncOptions,
     lease_owner: &str,
     log_progress: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<AgentSessionSyncReport> {
     let mut report = AgentSessionSyncReport::default();
+
+    if is_cancelled(cancel) {
+        return Ok(report);
+    }
 
     if options.selection.includes_codex() && config.sources.codex.enabled {
         let root = resolve_source_root(
@@ -244,6 +284,9 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
                 let files = discover_jsonl_files(&root);
                 let total = files.len();
                 for (index, path) in files.into_iter().enumerate() {
+                    if is_cancelled(cancel) {
+                        return Ok(report);
+                    }
                     if log_progress {
                         eprintln!(
                             "mempalace: codex session {}/{}: {}",
@@ -259,9 +302,13 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
                         options.dry_run,
                         lease_owner,
                         log_progress,
+                        cancel,
                         &mut report,
                     )
                     .await?;
+                }
+                if is_cancelled(cancel) {
+                    return Ok(report);
                 }
                 if options.allow_initial_backfill && !options.dry_run {
                     renew_sync_lease(store, lease_owner).await?;
@@ -270,9 +317,13 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
                         .await?;
                 }
             }
-        } else if !root.is_dir() {
+        } else {
             report.sources_missing += 1;
         }
+    }
+
+    if is_cancelled(cancel) {
+        return Ok(report);
     }
 
     if options.selection.includes_claude() && config.sources.claude.enabled {
@@ -281,7 +332,8 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
             &[".claude", "projects"],
         )?;
         if root.is_dir() {
-            let root_key = canonical_path_string(&root)?;
+            let canonical_root = root.canonicalize()?;
+            let root_key = canonical_root.to_string_lossy().to_string();
             let sessions_initialized = options.allow_initial_backfill
                 || store
                     .agent_session_root_initialized(CLAUDE_ADAPTER, &root_key)
@@ -290,6 +342,9 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
                 let files = discover_claude_session_files(&root)?;
                 let total = files.len();
                 for (index, path) in files.into_iter().enumerate() {
+                    if is_cancelled(cancel) {
+                        return Ok(report);
+                    }
                     if log_progress {
                         eprintln!(
                             "mempalace: claude session {}/{}: {}",
@@ -305,9 +360,13 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
                         options.dry_run,
                         lease_owner,
                         log_progress,
+                        cancel,
                         &mut report,
                     )
                     .await?;
+                }
+                if is_cancelled(cancel) {
+                    return Ok(report);
                 }
                 if options.allow_initial_backfill && !options.dry_run {
                     renew_sync_lease(store, lease_owner).await?;
@@ -318,6 +377,9 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
             } else {
                 report.sources_needing_backfill += 1;
             }
+            if is_cancelled(cancel) {
+                return Ok(report);
+            }
             if config.sources.claude.include_memory
                 && (options.allow_initial_backfill
                     || store
@@ -327,6 +389,9 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
                 let files = discover_claude_memory_files(&root);
                 let total = files.len();
                 for (index, path) in files.into_iter().enumerate() {
+                    if is_cancelled(cancel) {
+                        return Ok(report);
+                    }
                     if log_progress {
                         eprintln!(
                             "mempalace: claude memory {}/{}: {}",
@@ -338,13 +403,17 @@ async fn sync_enabled_sources<S: AgentSessionStore + ?Sized>(
                     renew_sync_lease_unless_dry(store, lease_owner, options.dry_run).await?;
                     sync_claude_memory_file(
                         store,
-                        &root,
+                        &canonical_root,
                         &path,
                         &config.sources.claude.memory_wing,
                         options.dry_run,
+                        lease_owner,
                         &mut report,
                     )
                     .await?;
+                }
+                if is_cancelled(cancel) {
+                    return Ok(report);
                 }
                 if options.allow_initial_backfill && !options.dry_run {
                     renew_sync_lease(store, lease_owner).await?;
@@ -388,17 +457,18 @@ async fn renew_sync_lease_unless_dry<S: AgentSessionStore + ?Sized>(
 
 async fn sync_claude_memory_file<S: AgentSessionStore + ?Sized>(
     store: &S,
-    root: &Path,
+    canonical_root: &Path,
     path: &Path,
     wing: &str,
     dry_run: bool,
+    lease_owner: &str,
     report: &mut AgentSessionSyncReport,
 ) -> Result<()> {
     report.files_seen += 1;
     let canonical = path.canonicalize()?;
     let source_path = canonical.to_string_lossy().to_string();
     let relative = canonical
-        .strip_prefix(root.canonicalize()?)
+        .strip_prefix(canonical_root)
         .unwrap_or(&canonical)
         .to_string_lossy()
         .replace('\\', "/");
@@ -473,27 +543,33 @@ async fn sync_claude_memory_file<S: AgentSessionStore + ?Sized>(
         return Ok(());
     }
 
+    let now = Utc::now();
     store
-        .commit_agent_session_sync(AgentSessionCommit {
-            checkpoint: AgentSessionCheckpoint {
-                adapter: CLAUDE_MEMORY_ADAPTER.to_owned(),
-                source_key,
-                source_path,
-                file_size,
-                modified_ns,
-                byte_offset: file_size,
-                fingerprint: fingerprint_before(&canonical, file_size)?,
-                parser_version: CLAUDE_MEMORY_PARSER_VERSION,
-                cursor_json: "{}".to_owned(),
-                updated_at: Utc::now().to_rfc3339(),
+        .commit_agent_session_sync_fenced(
+            AgentSessionCommit {
+                checkpoint: AgentSessionCheckpoint {
+                    adapter: CLAUDE_MEMORY_ADAPTER.to_owned(),
+                    source_key,
+                    source_path,
+                    file_size,
+                    modified_ns,
+                    byte_offset: file_size,
+                    fingerprint: fingerprint_before(&canonical, file_size)?,
+                    parser_version: CLAUDE_MEMORY_PARSER_VERSION,
+                    cursor_json: "{}".to_owned(),
+                    updated_at: now.to_rfc3339(),
+                },
+                drawers,
+                replace_source: true,
             },
-            drawers,
-            replace_source: true,
-        })
+            Some(lease_owner),
+            now.timestamp_millis(),
+        )
         .await?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_claude_file<S: AgentSessionStore + ?Sized>(
     store: &S,
     path: &Path,
@@ -501,6 +577,7 @@ async fn sync_claude_file<S: AgentSessionStore + ?Sized>(
     dry_run: bool,
     lease_owner: &str,
     log_progress: bool,
+    cancel: Option<&AtomicBool>,
     report: &mut AgentSessionSyncReport,
 ) -> Result<()> {
     report.files_seen += 1;
@@ -524,18 +601,20 @@ async fn sync_claude_file<S: AgentSessionStore + ?Sized>(
         return Ok(());
     }
 
-    let append_state = checkpoint.as_ref().filter(|state| {
-        state.parser_version == CLAUDE_PARSER_VERSION
+    let append_state = checkpoint.as_ref().and_then(|state| {
+        (state.parser_version == CLAUDE_PARSER_VERSION
             && state.source_path == source_path
             && file_size > state.file_size
             && state.byte_offset <= file_size
             && fingerprint_before(&canonical, state.byte_offset)
-                .is_ok_and(|fingerprint| fingerprint == state.fingerprint)
+                .is_ok_and(|fingerprint| fingerprint == state.fingerprint))
+        .then(|| serde_json::from_str::<SessionCursor>(&state.cursor_json).ok())
+        .flatten()
+        .map(|cursor| (state.byte_offset, cursor))
     });
-    let (start_offset, cursor, replace_source) = if let Some(state) = append_state {
-        let cursor = serde_json::from_str(&state.cursor_json).unwrap_or_default();
+    let (start_offset, cursor, replace_source) = if let Some((offset, cursor)) = append_state {
         report.files_appended += 1;
-        (state.byte_offset, cursor, false)
+        (offset, cursor, false)
     } else {
         report.files_reconciled += 1;
         (0, SessionCursor::default(), true)
@@ -545,6 +624,9 @@ async fn sync_claude_file<S: AgentSessionStore + ?Sized>(
     let mut next_cursor = cursor;
     let mut replace_batch_source = replace_source;
     loop {
+        if is_cancelled(cancel) {
+            break;
+        }
         renew_sync_lease_unless_dry(store, lease_owner, dry_run).await?;
         let outcome = parse_claude_file(&canonical, next_offset, next_cursor)?;
         report.malformed_records += outcome.malformed_records;
@@ -562,24 +644,33 @@ async fn sync_claude_file<S: AgentSessionStore + ?Sized>(
         }
 
         if !dry_run {
+            let now = Utc::now();
             renew_sync_lease(store, lease_owner).await?;
             store
-                .commit_agent_session_sync(AgentSessionCommit {
-                    checkpoint: AgentSessionCheckpoint {
-                        adapter: CLAUDE_ADAPTER.to_owned(),
-                        source_key: source_key.clone(),
-                        source_path: source_path.clone(),
-                        file_size: if batch_full { byte_offset } else { file_size },
-                        modified_ns,
-                        byte_offset,
-                        fingerprint: fingerprint_before(&canonical, byte_offset)?,
-                        parser_version: CLAUDE_PARSER_VERSION,
-                        cursor_json,
-                        updated_at: Utc::now().to_rfc3339(),
+                .commit_agent_session_sync_fenced(
+                    AgentSessionCommit {
+                        checkpoint: AgentSessionCheckpoint {
+                            adapter: CLAUDE_ADAPTER.to_owned(),
+                            source_key: source_key.clone(),
+                            source_path: source_path.clone(),
+                            file_size: if batch_full {
+                                byte_offset
+                            } else {
+                                file_size.max(byte_offset)
+                            },
+                            modified_ns,
+                            byte_offset,
+                            fingerprint: fingerprint_before(&canonical, byte_offset)?,
+                            parser_version: CLAUDE_PARSER_VERSION,
+                            cursor_json,
+                            updated_at: now.to_rfc3339(),
+                        },
+                        drawers,
+                        replace_source: replace_batch_source,
                     },
-                    drawers,
-                    replace_source: replace_batch_source,
-                })
+                    Some(lease_owner),
+                    now.timestamp_millis(),
+                )
                 .await?;
         }
         if !batch_full {
@@ -592,6 +683,7 @@ async fn sync_claude_file<S: AgentSessionStore + ?Sized>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_codex_file<S: AgentSessionStore + ?Sized>(
     store: &S,
     path: &Path,
@@ -599,6 +691,7 @@ async fn sync_codex_file<S: AgentSessionStore + ?Sized>(
     dry_run: bool,
     lease_owner: &str,
     log_progress: bool,
+    cancel: Option<&AtomicBool>,
     report: &mut AgentSessionSyncReport,
 ) -> Result<()> {
     report.files_seen += 1;
@@ -622,18 +715,20 @@ async fn sync_codex_file<S: AgentSessionStore + ?Sized>(
         return Ok(());
     }
 
-    let append_state = checkpoint.as_ref().filter(|state| {
-        state.parser_version == CODEX_PARSER_VERSION
+    let append_state = checkpoint.as_ref().and_then(|state| {
+        (state.parser_version == CODEX_PARSER_VERSION
             && state.source_path == source_path
             && file_size > state.file_size
             && state.byte_offset <= file_size
             && fingerprint_before(&canonical, state.byte_offset)
-                .is_ok_and(|fingerprint| fingerprint == state.fingerprint)
+                .is_ok_and(|fingerprint| fingerprint == state.fingerprint))
+        .then(|| serde_json::from_str::<SessionCursor>(&state.cursor_json).ok())
+        .flatten()
+        .map(|cursor| (state.byte_offset, cursor))
     });
-    let (start_offset, cursor, replace_source) = if let Some(state) = append_state {
-        let cursor = serde_json::from_str(&state.cursor_json).unwrap_or_default();
+    let (start_offset, cursor, replace_source) = if let Some((offset, cursor)) = append_state {
         report.files_appended += 1;
-        (state.byte_offset, cursor, false)
+        (offset, cursor, false)
     } else {
         report.files_reconciled += 1;
         (0, SessionCursor::default(), true)
@@ -643,6 +738,9 @@ async fn sync_codex_file<S: AgentSessionStore + ?Sized>(
     let mut next_cursor = cursor;
     let mut replace_batch_source = replace_source;
     loop {
+        if is_cancelled(cancel) {
+            break;
+        }
         renew_sync_lease_unless_dry(store, lease_owner, dry_run).await?;
         let outcome = parse_codex_file(&canonical, next_offset, next_cursor)?;
         report.malformed_records += outcome.malformed_records;
@@ -664,24 +762,33 @@ async fn sync_codex_file<S: AgentSessionStore + ?Sized>(
         }
 
         if !dry_run {
+            let now = Utc::now();
             renew_sync_lease(store, lease_owner).await?;
             store
-                .commit_agent_session_sync(AgentSessionCommit {
-                    checkpoint: AgentSessionCheckpoint {
-                        adapter: CODEX_ADAPTER.to_owned(),
-                        source_key: source_key.clone(),
-                        source_path: source_path.clone(),
-                        file_size: if batch_full { byte_offset } else { file_size },
-                        modified_ns,
-                        byte_offset,
-                        fingerprint: fingerprint_before(&canonical, byte_offset)?,
-                        parser_version: CODEX_PARSER_VERSION,
-                        cursor_json,
-                        updated_at: Utc::now().to_rfc3339(),
+                .commit_agent_session_sync_fenced(
+                    AgentSessionCommit {
+                        checkpoint: AgentSessionCheckpoint {
+                            adapter: CODEX_ADAPTER.to_owned(),
+                            source_key: source_key.clone(),
+                            source_path: source_path.clone(),
+                            file_size: if batch_full {
+                                byte_offset
+                            } else {
+                                file_size.max(byte_offset)
+                            },
+                            modified_ns,
+                            byte_offset,
+                            fingerprint: fingerprint_before(&canonical, byte_offset)?,
+                            parser_version: CODEX_PARSER_VERSION,
+                            cursor_json,
+                            updated_at: now.to_rfc3339(),
+                        },
+                        drawers,
+                        replace_source: replace_batch_source,
                     },
-                    drawers,
-                    replace_source: replace_batch_source,
-                })
+                    Some(lease_owner),
+                    now.timestamp_millis(),
+                )
                 .await?;
         }
         if !batch_full {
@@ -707,10 +814,11 @@ fn parse_codex_file(
     let mut malformed_records = 0;
     let mut records_read = 0;
     let mut batch_full = false;
+    let mut line = Vec::new();
 
     loop {
         let record_offset = offset;
-        let mut line = Vec::new();
+        line.clear();
         let read = reader.read_until(b'\n', &mut line)?;
         if read == 0 {
             break;
@@ -766,10 +874,11 @@ fn parse_claude_file(
     let mut malformed_records = 0;
     let mut records_read = 0;
     let mut batch_full = false;
+    let mut line = Vec::new();
 
     loop {
         let record_offset = offset;
-        let mut line = Vec::new();
+        line.clear();
         let read = reader.read_until(b'\n', &mut line)?;
         if read == 0 {
             break;
@@ -1261,20 +1370,19 @@ fn fingerprint_before(path: &Path, offset: u64) -> Result<String> {
     let start = offset.saturating_sub(FINGERPRINT_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut remaining = (offset - start) as usize;
-    let mut buffer = vec![0_u8; remaining];
+    let mut buffer = [0_u8; FINGERPRINT_BYTES as usize];
     let mut read = 0;
     while remaining > 0 {
-        let count = file.read(&mut buffer[read..])?;
+        let count = file.read(&mut buffer[read..read + remaining])?;
         if count == 0 {
             break;
         }
         read += count;
         remaining -= count;
     }
-    buffer.truncate(read);
     let mut hash = 0xcbf29ce484222325_u64;
-    for byte in buffer {
-        hash ^= u64::from(byte);
+    for byte in &buffer[..read] {
+        hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     Ok(format!("{hash:016x}"))
@@ -1924,5 +2032,235 @@ mod tests {
         assert_eq!(drawers.len(), 1);
         assert!(drawers[0].content.contains("full workspace suite last"));
         assert!(!drawers[0].content.contains("targeted tests first"));
+    }
+
+    type FencedCommitLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    #[derive(Clone, Default)]
+    struct FencingTestStore {
+        inner: TestStore,
+        active_lease: Arc<Mutex<Option<String>>>,
+        released_owners: Arc<Mutex<Vec<String>>>,
+        fenced_commits: FencedCommitLog,
+        cancel_after_commits: Option<(usize, Arc<std::sync::atomic::AtomicBool>)>,
+    }
+
+    #[async_trait]
+    impl AgentSessionStore for FencingTestStore {
+        async fn agent_session_checkpoint(
+            &self,
+            adapter: &str,
+            source_key: &str,
+        ) -> Result<Option<AgentSessionCheckpoint>> {
+            self.inner
+                .agent_session_checkpoint(adapter, source_key)
+                .await
+        }
+
+        async fn agent_session_root_initialized(&self, adapter: &str, root: &str) -> Result<bool> {
+            self.inner
+                .agent_session_root_initialized(adapter, root)
+                .await
+        }
+
+        async fn mark_agent_session_root_initialized(
+            &self,
+            adapter: &str,
+            root: &str,
+        ) -> Result<()> {
+            self.inner
+                .mark_agent_session_root_initialized(adapter, root)
+                .await
+        }
+
+        async fn commit_agent_session_sync(&self, commit: AgentSessionCommit) -> Result<usize> {
+            self.inner.commit_agent_session_sync(commit).await
+        }
+
+        async fn commit_agent_session_sync_fenced(
+            &self,
+            commit: AgentSessionCommit,
+            lease_owner: Option<&str>,
+            _now_ms: i64,
+        ) -> Result<usize> {
+            let count = {
+                let mut fenced = self.fenced_commits.lock().unwrap();
+                fenced.push((
+                    commit.checkpoint.adapter.clone(),
+                    lease_owner.map(str::to_owned),
+                ));
+                fenced.len()
+            };
+            let written = self.inner.commit_agent_session_sync(commit).await?;
+            if let Some((limit, flag)) = &self.cancel_after_commits
+                && count >= *limit
+            {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(written)
+        }
+
+        async fn try_acquire_agent_session_lease(
+            &self,
+            owner: &str,
+            _now_ms: i64,
+            _expires_at_ms: i64,
+        ) -> Result<bool> {
+            *self.active_lease.lock().unwrap() = Some(owner.to_owned());
+            Ok(true)
+        }
+
+        async fn renew_agent_session_lease(
+            &self,
+            _owner: &str,
+            _expires_at_ms: i64,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn release_agent_session_lease(&self, owner: &str) -> Result<()> {
+            self.released_owners.lock().unwrap().push(owner.to_owned());
+            let mut active = self.active_lease.lock().unwrap();
+            if active.as_deref() == Some(owner) {
+                *active = None;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn fenced_commits_pass_lease_owner_for_all_adapters() {
+        let tmp = tempdir().unwrap();
+        let codex_dir = tmp.path().join("codex");
+        let claude_dir = tmp.path().join("claude");
+        let project_dir = claude_dir.join("proj");
+        let memory_dir = project_dir.join("memory");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&memory_dir).unwrap();
+        fs::write(codex_dir.join("c.jsonl"), "{}\n").unwrap();
+        fs::write(project_dir.join("s.jsonl"), "{}\n").unwrap();
+        fs::write(memory_dir.join("m.md"), "Durable memory fact.").unwrap();
+
+        let mut config = AgentSessionsConfig::default();
+        config.sources.codex.enabled = true;
+        config.sources.codex.path = Some(codex_dir);
+        config.sources.claude.enabled = true;
+        config.sources.claude.path = Some(claude_dir);
+        config.sources.claude.include_memory = true;
+        let store = FencingTestStore::default();
+
+        sync_agent_sessions(
+            &store,
+            &config,
+            AgentSessionSyncOptions {
+                selection: AgentSessionSelection::All,
+                dry_run: false,
+                allow_initial_backfill: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let fenced = store.fenced_commits.lock().unwrap().clone();
+        let released = store.released_owners.lock().unwrap().clone();
+        assert_eq!(released.len(), 1);
+        assert_eq!(fenced.len(), 3);
+        for (adapter, owner) in &fenced {
+            assert_eq!(
+                owner.as_deref(),
+                Some(released[0].as_str()),
+                "adapter {adapter} must pass active lease owner"
+            );
+        }
+        assert!(store.active_lease.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellable_sync_stops_cleanly_skips_init_and_releases_lease() {
+        let tmp = tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join("a.jsonl"), "{}\n").unwrap();
+        fs::write(sessions.join("b.jsonl"), "{}\n").unwrap();
+
+        let mut config = AgentSessionsConfig::default();
+        config.sources.codex.enabled = true;
+        config.sources.codex.path = Some(sessions);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = FencingTestStore {
+            cancel_after_commits: Some((1, Arc::clone(&cancel))),
+            ..FencingTestStore::default()
+        };
+
+        let report = super::sync_agent_sessions_cancellable(
+            &store,
+            &config,
+            AgentSessionSyncOptions {
+                selection: AgentSessionSelection::Codex,
+                dry_run: false,
+                allow_initial_backfill: true,
+            },
+            Some(cancel),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.files_seen, 1);
+        assert!(store.inner.roots.lock().unwrap().is_empty());
+        assert!(store.active_lease.lock().unwrap().is_none());
+        assert_eq!(store.released_owners.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn corrupted_cursor_json_forces_reconcile_from_zero() {
+        let tmp = tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let session_file = sessions.join("session.jsonl");
+        let prefix = concat!(
+            "{\"timestamp\":\"2026-07-15T01:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"session-corrupt\",\"cwd\":\"/workspace/demo\"}}\n",
+            "{\"timestamp\":\"2026-07-15T01:01:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Recover this prompt?\"}}\n"
+        );
+        fs::write(&session_file, prefix).unwrap();
+
+        let mut config = AgentSessionsConfig::default();
+        config.sources.codex.enabled = true;
+        config.sources.codex.path = Some(sessions);
+        let store = TestStore::default();
+        let options = AgentSessionSyncOptions {
+            selection: AgentSessionSelection::Codex,
+            dry_run: false,
+            allow_initial_backfill: true,
+        };
+
+        sync_agent_sessions(&store, &config, options).await.unwrap();
+        {
+            let mut checkpoints = store.checkpoints.lock().unwrap();
+            let checkpoint = checkpoints.values_mut().next().unwrap();
+            checkpoint.cursor_json = "{not valid json".to_owned();
+        }
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_file)
+            .unwrap();
+        file.write_all(
+            concat!(
+                r#"{"timestamp":"2026-07-15T01:02:00Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Yes, after reconciling."}]}}"#,
+                "\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        file.flush().unwrap();
+
+        let report = sync_agent_sessions(&store, &config, options).await.unwrap();
+        assert_eq!(report.files_reconciled, 1);
+        assert_eq!(report.files_appended, 0);
+        assert_eq!(report.drawers_written, 1);
+        let drawers = store.drawers.lock().unwrap();
+        assert_eq!(
+            drawers[0].content,
+            "user: Recover this prompt?\nassistant: Yes, after reconciling."
+        );
     }
 }

@@ -1,14 +1,18 @@
 use std::{
-    fs,
+    fmt, fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::ToSql};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{MempalaceError, Result};
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const DEFAULT_KG_FILENAME: &str = "knowledge_graph.sqlite3";
 
@@ -52,9 +56,18 @@ pub struct KnowledgeGraphStats {
     pub relationship_types: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KnowledgeGraph {
     db_path: PathBuf,
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl fmt::Debug for KnowledgeGraph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KnowledgeGraph")
+            .field("db_path", &self.db_path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl KnowledgeGraph {
@@ -64,9 +77,24 @@ impl KnowledgeGraph {
             return Err(MempalaceError::MissingParent(db_path));
         };
 
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
 
-        let graph = Self { db_path };
+        let conn = Connection::open(&db_path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            ",
+        )?;
+
+        let graph = Self {
+            db_path,
+            conn: Arc::new(Mutex::new(conn)),
+        };
         graph.init_db()?;
         Ok(graph)
     }
@@ -81,12 +109,17 @@ impl KnowledgeGraph {
         entity_type: &str,
         properties_json: Option<&str>,
     ) -> Result<String> {
+        Self::validate_non_empty(name, "entity name")?;
         let entity_id = Self::entity_id(name);
         let properties_json = properties_json.unwrap_or("{}");
-        let conn = self.connection()?;
+        let conn = self.lock_connection()?;
 
         conn.execute(
-            "INSERT OR REPLACE INTO entities (id, name, type, properties) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO entities (id, name, type, properties) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(id) DO UPDATE SET \
+             name = excluded.name, \
+             type = excluded.type, \
+             properties = excluded.properties",
             params![entity_id, name, entity_type, properties_json],
         )?;
 
@@ -105,21 +138,26 @@ impl KnowledgeGraph {
         source_closet: Option<&str>,
         source_file: Option<&str>,
     ) -> Result<String> {
+        Self::validate_non_empty(subject, "subject")?;
+        Self::validate_non_empty(predicate, "predicate")?;
+        Self::validate_non_empty(object, "object")?;
+
         let subject_id = Self::entity_id(subject);
         let object_id = Self::entity_id(object);
         let predicate = Self::normalize_predicate(predicate);
 
-        let conn = self.connection()?;
-        conn.execute(
+        let mut conn = self.lock_connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT OR IGNORE INTO entities (id, name) VALUES (?1, ?2)",
             params![subject_id, subject],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO entities (id, name) VALUES (?1, ?2)",
             params![object_id, object],
         )?;
 
-        let existing = conn
+        let existing = tx
             .query_row(
                 "SELECT id FROM triples WHERE subject = ?1 AND predicate = ?2 AND object = ?3 AND valid_to IS NULL",
                 params![subject_id, predicate, object_id],
@@ -128,6 +166,7 @@ impl KnowledgeGraph {
             .optional()?;
 
         if let Some(existing_id) = existing {
+            tx.commit()?;
             return Ok(existing_id);
         }
 
@@ -139,7 +178,7 @@ impl KnowledgeGraph {
             Uuid::now_v7().simple()
         );
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO triples (id, subject, predicate, object, valid_from, valid_to, confidence, source_closet, source_file) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 triple_id,
@@ -153,6 +192,7 @@ impl KnowledgeGraph {
                 source_file
             ],
         )?;
+        tx.commit()?;
 
         Ok(triple_id)
     }
@@ -168,7 +208,7 @@ impl KnowledgeGraph {
             .map(str::to_owned)
             .unwrap_or_else(|| Utc::now().date_naive().to_string());
 
-        let conn = self.connection()?;
+        let conn = self.lock_connection()?;
         conn.execute(
             "UPDATE triples SET valid_to = ?1 WHERE subject = ?2 AND predicate = ?3 AND object = ?4 AND valid_to IS NULL",
             params![
@@ -189,98 +229,61 @@ impl KnowledgeGraph {
         direction: &str,
     ) -> Result<Vec<RelationshipRecord>> {
         let entity_id = Self::entity_id(name);
-        let conn = self.connection()?;
+        let conn = self.lock_connection()?;
         let mut results = Vec::new();
+        let temporal_filter = if as_of.is_some() {
+            " AND (t.valid_from IS NULL OR t.valid_from <= ?2) AND (t.valid_to IS NULL OR t.valid_to >= ?2)"
+        } else {
+            ""
+        };
+        let query_params: Vec<&dyn ToSql> = match &as_of {
+            Some(date) => vec![&entity_id, date],
+            None => vec![&entity_id],
+        };
 
         if matches!(direction, "outgoing" | "both") {
-            let base = "SELECT t.predicate, o.name, t.valid_from, t.valid_to, t.confidence, t.source_closet FROM triples t JOIN entities o ON t.object = o.id WHERE t.subject = ?1";
-            let sql = if as_of.is_some() {
-                format!(
-                    "{base} AND (t.valid_from IS NULL OR t.valid_from <= ?2) AND (t.valid_to IS NULL OR t.valid_to >= ?2)"
-                )
-            } else {
-                base.to_owned()
-            };
-
+            let sql = format!(
+                "SELECT t.predicate, o.name, t.valid_from, t.valid_to, t.confidence, t.source_closet \
+                 FROM triples t JOIN entities o ON t.object = o.id WHERE t.subject = ?1{temporal_filter}"
+            );
             let mut stmt = conn.prepare(&sql)?;
-            if let Some(as_of) = as_of {
-                let mut rows = stmt.query(params![entity_id, as_of])?;
-                while let Some(row) = rows.next()? {
-                    let valid_to: Option<String> = row.get(3)?;
-                    results.push(RelationshipRecord {
-                        direction: "outgoing".to_owned(),
-                        subject: name.to_owned(),
-                        predicate: row.get(0)?,
-                        object: row.get(1)?,
-                        valid_from: row.get(2)?,
-                        valid_to: valid_to.clone(),
-                        confidence: row.get(4)?,
-                        source_closet: row.get(5)?,
-                        current: valid_to.is_none(),
-                    });
-                }
-            } else {
-                let mut rows = stmt.query(params![entity_id])?;
-                while let Some(row) = rows.next()? {
-                    let valid_to: Option<String> = row.get(3)?;
-                    results.push(RelationshipRecord {
-                        direction: "outgoing".to_owned(),
-                        subject: name.to_owned(),
-                        predicate: row.get(0)?,
-                        object: row.get(1)?,
-                        valid_from: row.get(2)?,
-                        valid_to: valid_to.clone(),
-                        confidence: row.get(4)?,
-                        source_closet: row.get(5)?,
-                        current: valid_to.is_none(),
-                    });
-                }
+            let mut rows = stmt.query(query_params.as_slice())?;
+            while let Some(row) = rows.next()? {
+                let valid_to: Option<String> = row.get(3)?;
+                results.push(RelationshipRecord {
+                    direction: "outgoing".to_owned(),
+                    subject: name.to_owned(),
+                    predicate: row.get(0)?,
+                    object: row.get(1)?,
+                    valid_from: row.get(2)?,
+                    current: valid_to.is_none(),
+                    valid_to,
+                    confidence: row.get(4)?,
+                    source_closet: row.get(5)?,
+                });
             }
         }
 
         if matches!(direction, "incoming" | "both") {
-            let base = "SELECT t.predicate, s.name, t.valid_from, t.valid_to, t.confidence, t.source_closet FROM triples t JOIN entities s ON t.subject = s.id WHERE t.object = ?1";
-            let sql = if as_of.is_some() {
-                format!(
-                    "{base} AND (t.valid_from IS NULL OR t.valid_from <= ?2) AND (t.valid_to IS NULL OR t.valid_to >= ?2)"
-                )
-            } else {
-                base.to_owned()
-            };
-
+            let sql = format!(
+                "SELECT t.predicate, s.name, t.valid_from, t.valid_to, t.confidence, t.source_closet \
+                 FROM triples t JOIN entities s ON t.subject = s.id WHERE t.object = ?1{temporal_filter}"
+            );
             let mut stmt = conn.prepare(&sql)?;
-            if let Some(as_of) = as_of {
-                let mut rows = stmt.query(params![entity_id, as_of])?;
-                while let Some(row) = rows.next()? {
-                    let valid_to: Option<String> = row.get(3)?;
-                    results.push(RelationshipRecord {
-                        direction: "incoming".to_owned(),
-                        subject: row.get(1)?,
-                        predicate: row.get(0)?,
-                        object: name.to_owned(),
-                        valid_from: row.get(2)?,
-                        valid_to: valid_to.clone(),
-                        confidence: row.get(4)?,
-                        source_closet: row.get(5)?,
-                        current: valid_to.is_none(),
-                    });
-                }
-            } else {
-                let mut rows = stmt.query(params![entity_id])?;
-                while let Some(row) = rows.next()? {
-                    let valid_to: Option<String> = row.get(3)?;
-                    results.push(RelationshipRecord {
-                        direction: "incoming".to_owned(),
-                        subject: row.get(1)?,
-                        predicate: row.get(0)?,
-                        object: name.to_owned(),
-                        valid_from: row.get(2)?,
-                        valid_to: valid_to.clone(),
-                        confidence: row.get(4)?,
-                        source_closet: row.get(5)?,
-                        current: valid_to.is_none(),
-                    });
-                }
+            let mut rows = stmt.query(query_params.as_slice())?;
+            while let Some(row) = rows.next()? {
+                let valid_to: Option<String> = row.get(3)?;
+                results.push(RelationshipRecord {
+                    direction: "incoming".to_owned(),
+                    subject: row.get(1)?,
+                    predicate: row.get(0)?,
+                    object: name.to_owned(),
+                    valid_from: row.get(2)?,
+                    current: valid_to.is_none(),
+                    valid_to,
+                    confidence: row.get(4)?,
+                    source_closet: row.get(5)?,
+                });
             }
         }
 
@@ -292,112 +295,88 @@ impl KnowledgeGraph {
         predicate: &str,
         as_of: Option<&str>,
     ) -> Result<Vec<FactRecord>> {
-        let conn = self.connection()?;
+        let conn = self.lock_connection()?;
         let predicate = Self::normalize_predicate(predicate);
-        let base = "SELECT s.name, o.name, t.valid_from, t.valid_to FROM triples t JOIN entities s ON t.subject = s.id JOIN entities o ON t.object = o.id WHERE t.predicate = ?1";
-        let sql = if as_of.is_some() {
-            format!(
-                "{base} AND (t.valid_from IS NULL OR t.valid_from <= ?2) AND (t.valid_to IS NULL OR t.valid_to >= ?2)"
-            )
+        let temporal_filter = if as_of.is_some() {
+            " AND (t.valid_from IS NULL OR t.valid_from <= ?2) AND (t.valid_to IS NULL OR t.valid_to >= ?2)"
         } else {
-            base.to_owned()
+            ""
+        };
+        let sql = format!(
+            "SELECT s.name, o.name, t.valid_from, t.valid_to \
+             FROM triples t JOIN entities s ON t.subject = s.id JOIN entities o ON t.object = o.id \
+             WHERE t.predicate = ?1{temporal_filter}"
+        );
+        let query_params: Vec<&dyn ToSql> = match &as_of {
+            Some(date) => vec![&predicate, date],
+            None => vec![&predicate],
         };
 
         let mut facts = Vec::new();
         let mut stmt = conn.prepare(&sql)?;
-        if let Some(as_of) = as_of {
-            let mut rows = stmt.query(params![predicate, as_of])?;
-            while let Some(row) = rows.next()? {
-                let valid_to: Option<String> = row.get(3)?;
-                facts.push(FactRecord {
-                    subject: row.get(0)?,
-                    predicate: predicate.clone(),
-                    object: row.get(1)?,
-                    valid_from: row.get(2)?,
-                    valid_to: valid_to.clone(),
-                    current: valid_to.is_none(),
-                });
-            }
-        } else {
-            let mut rows = stmt.query(params![predicate])?;
-            while let Some(row) = rows.next()? {
-                let valid_to: Option<String> = row.get(3)?;
-                facts.push(FactRecord {
-                    subject: row.get(0)?,
-                    predicate: predicate.clone(),
-                    object: row.get(1)?,
-                    valid_from: row.get(2)?,
-                    valid_to: valid_to.clone(),
-                    current: valid_to.is_none(),
-                });
-            }
+        let mut rows = stmt.query(query_params.as_slice())?;
+        while let Some(row) = rows.next()? {
+            let valid_to: Option<String> = row.get(3)?;
+            facts.push(FactRecord {
+                subject: row.get(0)?,
+                predicate: predicate.clone(),
+                object: row.get(1)?,
+                valid_from: row.get(2)?,
+                current: valid_to.is_none(),
+                valid_to,
+            });
         }
 
         Ok(facts)
     }
 
     pub fn timeline(&self, entity_name: Option<&str>) -> Result<Vec<FactRecord>> {
-        let conn = self.connection()?;
-        let (sql, params_vec): (String, Vec<String>) = if let Some(entity_name) = entity_name {
-            let entity_id = Self::entity_id(entity_name);
-            (
-                "SELECT s.name, t.predicate, o.name, t.valid_from, t.valid_to FROM triples t JOIN entities s ON t.subject = s.id JOIN entities o ON t.object = o.id WHERE t.subject = ?1 OR t.object = ?1 ORDER BY t.valid_from IS NULL, t.valid_from ASC LIMIT 100".to_owned(),
-                vec![entity_id],
-            )
+        let conn = self.lock_connection()?;
+        let entity_id = entity_name.map(Self::entity_id);
+        let where_clause = if entity_id.is_some() {
+            " WHERE t.subject = ?1 OR t.object = ?1"
         } else {
-            (
-                "SELECT s.name, t.predicate, o.name, t.valid_from, t.valid_to FROM triples t JOIN entities s ON t.subject = s.id JOIN entities o ON t.object = o.id ORDER BY t.valid_from IS NULL, t.valid_from ASC LIMIT 100".to_owned(),
-                Vec::new(),
-            )
+            ""
+        };
+        let sql = format!(
+            "SELECT s.name, t.predicate, o.name, t.valid_from, t.valid_to \
+             FROM triples t JOIN entities s ON t.subject = s.id JOIN entities o ON t.object = o.id\
+             {where_clause} ORDER BY t.valid_from IS NULL, t.valid_from ASC LIMIT 100"
+        );
+        let query_params: Vec<&dyn ToSql> = match &entity_id {
+            Some(id) => vec![id],
+            None => Vec::new(),
         };
 
         let mut facts = Vec::new();
         let mut stmt = conn.prepare(&sql)?;
-        if params_vec.is_empty() {
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let valid_to: Option<String> = row.get(4)?;
-                facts.push(FactRecord {
-                    subject: row.get(0)?,
-                    predicate: row.get(1)?,
-                    object: row.get(2)?,
-                    valid_from: row.get(3)?,
-                    valid_to: valid_to.clone(),
-                    current: valid_to.is_none(),
-                });
-            }
-        } else {
-            let mut rows = stmt.query(params![params_vec[0]])?;
-            while let Some(row) = rows.next()? {
-                let valid_to: Option<String> = row.get(4)?;
-                facts.push(FactRecord {
-                    subject: row.get(0)?,
-                    predicate: row.get(1)?,
-                    object: row.get(2)?,
-                    valid_from: row.get(3)?,
-                    valid_to: valid_to.clone(),
-                    current: valid_to.is_none(),
-                });
-            }
+        let mut rows = stmt.query(query_params.as_slice())?;
+        while let Some(row) = rows.next()? {
+            let valid_to: Option<String> = row.get(4)?;
+            facts.push(FactRecord {
+                subject: row.get(0)?,
+                predicate: row.get(1)?,
+                object: row.get(2)?,
+                valid_from: row.get(3)?,
+                current: valid_to.is_none(),
+                valid_to,
+            });
         }
 
         Ok(facts)
     }
 
     pub fn stats(&self) -> Result<KnowledgeGraphStats> {
-        let conn = self.connection()?;
+        let conn = self.lock_connection()?;
 
         let entities = conn.query_row("SELECT COUNT(*) FROM entities", [], |row| {
             row.get::<_, i64>(0)
         })? as usize;
-        let triples = conn.query_row("SELECT COUNT(*) FROM triples", [], |row| {
-            row.get::<_, i64>(0)
-        })? as usize;
-        let current_facts = conn.query_row(
-            "SELECT COUNT(*) FROM triples WHERE valid_to IS NULL",
+        let (triples, current_facts) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN valid_to IS NULL THEN 1 ELSE 0 END), 0) FROM triples",
             [],
-            |row| row.get::<_, i64>(0),
-        )? as usize;
+            |row| Ok((row.get::<_, i64>(0)? as usize, row.get::<_, i64>(1)? as usize)),
+        )?;
 
         let relationship_types = {
             let mut stmt =
@@ -420,7 +399,7 @@ impl KnowledgeGraph {
     }
 
     fn init_db(&self) -> Result<()> {
-        let conn = self.connection()?;
+        let conn = self.lock_connection()?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS entities (
@@ -450,15 +429,26 @@ impl KnowledgeGraph {
             CREATE INDEX IF NOT EXISTS idx_triples_object ON triples(object);
             CREATE INDEX IF NOT EXISTS idx_triples_predicate ON triples(predicate);
             CREATE INDEX IF NOT EXISTS idx_triples_valid ON triples(valid_from, valid_to);
+            CREATE INDEX IF NOT EXISTS idx_triples_spo_active ON triples(subject, predicate, object) WHERE valid_to IS NULL;
             ",
         )?;
         Ok(())
     }
 
-    fn connection(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.db_path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        Ok(conn)
+    fn lock_connection(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| MempalaceError::LockPoisoned("knowledge_graph_connection"))
+    }
+
+    fn validate_non_empty(value: &str, field: &str) -> Result<()> {
+        if value.trim().is_empty() {
+            return Err(MempalaceError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{field} must not be empty or whitespace"),
+            )));
+        }
+        Ok(())
     }
 
     pub fn entity_id(name: &str) -> String {
@@ -617,5 +607,178 @@ mod tests {
 
         let timeline = graph.timeline(Some("hub")).unwrap();
         assert_eq!(timeline.len(), 100);
+    }
+
+    #[test]
+    fn concurrent_add_triple_deduplicates_active_facts() {
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("kg.sqlite3");
+        let graph = KnowledgeGraph::new(&db_path).unwrap();
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let g = if i % 2 == 0 {
+                    graph.clone()
+                } else {
+                    KnowledgeGraph::new(&db_path).unwrap()
+                };
+                std::thread::spawn(move || {
+                    g.add_triple("Alice", "knows", "Bob", None, None, 1.0, None, None)
+                        .unwrap()
+                })
+            })
+            .collect();
+
+        let ids: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(ids.iter().all(|id| id == &ids[0]));
+
+        let stats = graph.stats().unwrap();
+        assert_eq!(stats.triples, 1);
+        assert_eq!(stats.current_facts, 1);
+        assert_eq!(stats.expired_facts, 0);
+    }
+
+    #[test]
+    fn add_entity_update_preserves_triples_and_created_at_with_foreign_keys() {
+        let tmp = tempdir().unwrap();
+        let graph = KnowledgeGraph::new(tmp.path().join("kg.sqlite3")).unwrap();
+
+        let entity_id = graph
+            .add_entity("Alice", "person", Some(r#"{"role":"engineer"}"#))
+            .unwrap();
+        graph
+            .add_triple("Alice", "knows", "Bob", None, None, 1.0, None, None)
+            .unwrap();
+
+        let created_before: String = {
+            let conn = graph.lock_connection().unwrap();
+            let fk_enabled: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(fk_enabled, 1);
+            conn.query_row(
+                "SELECT created_at FROM entities WHERE id = ?1",
+                [&entity_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        graph
+            .add_entity("Alice", "staff_engineer", Some(r#"{"team":"core"}"#))
+            .unwrap();
+
+        let (created_after, entity_type, props): (String, String, String) = {
+            let conn = graph.lock_connection().unwrap();
+            conn.query_row(
+                "SELECT created_at, type, properties FROM entities WHERE id = ?1",
+                [&entity_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(created_after, created_before);
+        assert_eq!(entity_type, "staff_engineer");
+        assert_eq!(props, r#"{"team":"core"}"#);
+
+        let relations = graph.query_entity("Alice", None, "outgoing").unwrap();
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].object, "Bob");
+    }
+
+    #[test]
+    fn as_of_temporal_boundaries_are_inclusive() {
+        let tmp = tempdir().unwrap();
+        let graph = KnowledgeGraph::new(tmp.path().join("kg.sqlite3")).unwrap();
+        graph
+            .add_triple(
+                "Alice",
+                "works_at",
+                "Acme",
+                Some("2024-01-10"),
+                Some("2024-12-20"),
+                1.0,
+                None,
+                None,
+            )
+            .unwrap();
+
+        for (date, expected_len) in [
+            ("2024-01-09", 0),
+            ("2024-01-10", 1),
+            ("2024-06-15", 1),
+            ("2024-12-20", 1),
+            ("2024-12-21", 0),
+        ] {
+            assert_eq!(
+                graph
+                    .query_entity("Alice", Some(date), "outgoing")
+                    .unwrap()
+                    .len(),
+                expected_len,
+                "outgoing query_entity as_of={date}"
+            );
+            assert_eq!(
+                graph
+                    .query_entity("Acme", Some(date), "incoming")
+                    .unwrap()
+                    .len(),
+                expected_len,
+                "incoming query_entity as_of={date}"
+            );
+            assert_eq!(
+                graph
+                    .query_relationship("works_at", Some(date))
+                    .unwrap()
+                    .len(),
+                expected_len,
+                "query_relationship as_of={date}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_or_whitespace_names_and_predicates() {
+        let tmp = tempdir().unwrap();
+        let graph = KnowledgeGraph::new(tmp.path().join("kg.sqlite3")).unwrap();
+
+        assert!(graph.add_entity("", "person", None).is_err());
+        assert!(graph.add_entity("   ", "person", None).is_err());
+        assert!(
+            graph
+                .add_triple("", "knows", "Bob", None, None, 1.0, None, None)
+                .is_err()
+        );
+        assert!(
+            graph
+                .add_triple("Alice", "  \t ", "Bob", None, None, 1.0, None, None)
+                .is_err()
+        );
+        assert!(
+            graph
+                .add_triple("Alice", "knows", "", None, None, 1.0, None, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn partial_active_index_and_wal_are_configured() {
+        let tmp = tempdir().unwrap();
+        let graph = KnowledgeGraph::new(tmp.path().join("kg.sqlite3")).unwrap();
+        let conn = graph.lock_connection().unwrap();
+
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+
+        let index_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_triples_spo_active'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_exists, 1);
     }
 }

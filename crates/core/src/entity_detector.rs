@@ -1,7 +1,9 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use ignore::WalkBuilder;
@@ -70,10 +72,10 @@ const PROJECT_VERB_PATTERNS: &[&str] = &[
     r"\bpip\s+install\s+{name}\b",
 ];
 
-const PROSE_EXTENSIONS: &[&str] = &[".txt", ".md", ".rst", ".csv"];
+const PROSE_EXTENSIONS: &[&str] = &["txt", "md", "rst", "csv"];
 const READABLE_EXTENSIONS: &[&str] = &[
-    ".txt", ".md", ".py", ".js", ".ts", ".json", ".yaml", ".yml", ".csv", ".rst", ".toml", ".sh",
-    ".rb", ".go", ".rs",
+    "txt", "md", "py", "js", "ts", "json", "yaml", "yml", "csv", "rst", "toml", "sh", "rb", "go",
+    "rs",
 ];
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -446,17 +448,19 @@ pub fn scan_for_detection(project_dir: impl AsRef<Path>, max_files: usize) -> Re
             continue;
         }
 
-        let Some(extension) = entry
-            .path()
-            .extension()
-            .map(|ext| format!(".{}", ext.to_string_lossy().to_lowercase()))
-        else {
+        let Some(extension) = entry.path().extension().and_then(|ext| ext.to_str()) else {
             continue;
         };
 
-        if PROSE_EXTENSIONS.contains(&extension.as_str()) {
+        if PROSE_EXTENSIONS
+            .iter()
+            .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        {
             prose.push(entry.into_path());
-        } else if READABLE_EXTENSIONS.contains(&extension.as_str()) {
+        } else if READABLE_EXTENSIONS
+            .iter()
+            .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        {
             readable.push(entry.into_path());
         }
     }
@@ -475,7 +479,8 @@ pub fn scan_for_detection(project_dir: impl AsRef<Path>, max_files: usize) -> Re
 
 pub fn detect_entities(file_paths: &[PathBuf], max_files: usize) -> Result<DetectedEntities> {
     let mut all_text = Vec::new();
-    let mut all_lines = Vec::new();
+    let mut all_lines_lower = Vec::new();
+    let mut read_buf = Vec::with_capacity(MAX_BYTES_PER_FILE);
     let mut files_read = 0usize;
 
     for path in file_paths {
@@ -483,18 +488,25 @@ pub fn detect_entities(file_paths: &[PathBuf], max_files: usize) -> Result<Detec
             break;
         }
 
-        let Ok(raw) = fs::read(path) else {
+        let Ok(file) = File::open(path) else {
             continue;
         };
-        let raw = &raw[..raw.len().min(MAX_BYTES_PER_FILE)];
-        let content = String::from_utf8_lossy(raw).into_owned();
-        all_lines.extend(content.lines().map(ToOwned::to_owned));
+        read_buf.clear();
+        if file
+            .take(MAX_BYTES_PER_FILE as u64)
+            .read_to_end(&mut read_buf)
+            .is_err()
+        {
+            continue;
+        }
+        let content = String::from_utf8_lossy(&read_buf).into_owned();
+        all_lines_lower.extend(content.lines().map(str::to_lowercase));
         all_text.push(content);
         files_read += 1;
     }
 
     let combined_text = all_text.join("\n");
-    let candidates = extract_candidates(&combined_text)?;
+    let candidates = extract_candidates(&combined_text);
     if candidates.is_empty() {
         return Ok(DetectedEntities::default());
     }
@@ -504,7 +516,7 @@ pub fn detect_entities(file_paths: &[PathBuf], max_files: usize) -> Result<Detec
     sorted.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
 
     for (name, frequency) in sorted {
-        let scores = score_entity(&name, &combined_text, &all_lines)?;
+        let scores = score_entity(&name, &combined_text, &all_lines_lower)?;
         let entity = classify_entity(name, frequency, scores);
         match entity.kind {
             DetectedEntityKind::Person => detected.people.push(entity),
@@ -529,16 +541,34 @@ pub fn detect_entities(file_paths: &[PathBuf], max_files: usize) -> Result<Detec
     Ok(detected)
 }
 
-fn extract_candidates(text: &str) -> Result<BTreeMap<String, usize>> {
-    let single = Regex::new(r"\b([A-Z][a-z]{1,19})\b")?;
-    let multi = Regex::new(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b")?;
+fn stopwords_set() -> &'static HashSet<&'static str> {
+    static STOP: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    STOP.get_or_init(|| STOPWORDS.iter().copied().collect())
+}
+
+fn pronoun_regex() -> &'static Regex {
+    static PRONOUN_RE: OnceLock<Regex> = OnceLock::new();
+    PRONOUN_RE.get_or_init(|| {
+        Regex::new(&format!("(?:{})", PRONOUN_PATTERNS.join("|"))).expect("pronoun regex is valid")
+    })
+}
+
+fn extract_candidates(text: &str) -> BTreeMap<String, usize> {
+    static SINGLE_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_RE: OnceLock<Regex> = OnceLock::new();
+    let single = SINGLE_RE
+        .get_or_init(|| Regex::new(r"\b([A-Z][a-z]{1,19})\b").expect("single regex is valid"));
+    let multi = MULTI_RE.get_or_init(|| {
+        Regex::new(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b").expect("multi regex is valid")
+    });
+    let stopwords = stopwords_set();
     let mut counts = BTreeMap::new();
 
     for capture in single.captures_iter(text) {
         let Some(word) = capture.get(1).map(|value| value.as_str()) else {
             continue;
         };
-        if !STOPWORDS.contains(&word.to_lowercase().as_str()) && word.len() > 1 {
+        if !stopwords.contains(word.to_lowercase().as_str()) && word.len() > 1 {
             *counts.entry(word.to_owned()).or_insert(0) += 1;
         }
     }
@@ -549,19 +579,19 @@ fn extract_candidates(text: &str) -> Result<BTreeMap<String, usize>> {
         };
         if !phrase
             .split_whitespace()
-            .any(|part| STOPWORDS.contains(&part.to_lowercase().as_str()))
+            .any(|part| stopwords.contains(part.to_lowercase().as_str()))
         {
             *counts.entry(phrase.to_owned()).or_insert(0) += 1;
         }
     }
 
-    Ok(counts
+    counts
         .into_iter()
         .filter(|(_, count)| *count >= 3)
-        .collect::<BTreeMap<_, _>>())
+        .collect::<BTreeMap<_, _>>()
 }
 
-fn score_entity(name: &str, text: &str, lines: &[String]) -> Result<ScoredEntity> {
+fn score_entity(name: &str, text: &str, lines_lower: &[String]) -> Result<ScoredEntity> {
     let escaped = regex::escape(name);
     let mut person_score = 0usize;
     let mut project_score = 0usize;
@@ -590,19 +620,18 @@ fn score_entity(name: &str, text: &str, lines: &[String]) -> Result<ScoredEntity
     }
 
     let name_lower = name.to_lowercase();
+    let pronouns = pronoun_regex();
     let mut pronoun_hits = 0usize;
-    for (index, line) in lines.iter().enumerate() {
-        if !line.to_lowercase().contains(&name_lower) {
+    for (index, line) in lines_lower.iter().enumerate() {
+        if !line.contains(&name_lower) {
             continue;
         }
         let start = index.saturating_sub(2);
-        let end = (index + 3).min(lines.len());
-        let window = lines[start..end].join(" ").to_lowercase();
-        if PRONOUN_PATTERNS.iter().any(|pattern| {
-            Regex::new(pattern)
-                .ok()
-                .is_some_and(|regex| regex.is_match(&window))
-        }) {
+        let end = (index + 3).min(lines_lower.len());
+        if lines_lower[start..end]
+            .iter()
+            .any(|window_line| pronouns.is_match(window_line))
+        {
             pronoun_hits += 1;
         }
     }
@@ -811,5 +840,22 @@ mod tests {
         assert!(detected.projects.iter().any(|entity| {
             entity.name == "Lantern" && entity.kind == DetectedEntityKind::Project
         }));
+    }
+
+    #[test]
+    fn scan_for_detection_handles_uppercase_extensions_and_caps_reads() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("NOTES.MD"), "hello\n").unwrap();
+        let big_file = tmp.path().join("big.md");
+        let mut content = " ".repeat(super::MAX_BYTES_PER_FILE + 100);
+        content.push_str("Zelda said hello. Zelda smiled. Thanks Zelda.");
+        fs::write(&big_file, content).unwrap();
+
+        let files = scan_for_detection(tmp.path(), 10).unwrap();
+        assert_eq!(files.len(), 2);
+        let detected = detect_entities(&[big_file], 10).unwrap();
+        assert!(detected.people.is_empty());
+        assert!(detected.projects.is_empty());
+        assert!(detected.uncertain.is_empty());
     }
 }

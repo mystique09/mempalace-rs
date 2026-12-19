@@ -140,17 +140,17 @@ impl MempalaceConfig {
     pub fn load_with_dir(config_dir: impl Into<PathBuf>) -> Result<Self> {
         let config_dir = config_dir.into();
         let config_path = config_dir.join("config.json");
-        let mut file_config = if config_path.exists() {
-            let raw = fs::read_to_string(&config_path)?;
-            serde_json::from_str(&raw)?
-        } else {
-            FileConfig::default()
+        let mut file_config = match fs::read_to_string(&config_path) {
+            Ok(raw) => serde_json::from_str(&raw)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => FileConfig::default(),
+            Err(err) => return Err(err.into()),
         };
 
         let people_map_path = config_dir.join("people_map.json");
-        if people_map_path.exists() {
-            let raw = fs::read_to_string(&people_map_path)?;
-            file_config.people_map = serde_json::from_str(&raw)?;
+        match fs::read_to_string(&people_map_path) {
+            Ok(raw) => file_config.people_map = serde_json::from_str(&raw)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
 
         Ok(Self {
@@ -177,14 +177,11 @@ impl MempalaceConfig {
 
     pub fn palace_path(&self) -> PathBuf {
         std::env::var_os("MEMPALACE_PALACE_PATH")
-            .or_else(|| std::env::var_os("MEMPAL_PALACE_PATH"))
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("MEMPAL_PALACE_PATH").filter(|value| !value.is_empty()))
             .map(PathBuf::from)
             .or_else(|| self.file_config.palace_path.clone())
-            .unwrap_or_else(|| {
-                Self::default_config_dir()
-                    .expect("home directory should exist")
-                    .join("palace")
-            })
+            .unwrap_or_else(|| self.config_dir.join("palace"))
     }
 
     pub fn store_path(&self) -> PathBuf {
@@ -302,14 +299,17 @@ impl MempalaceConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::Mutex};
 
     use tempfile::tempdir;
 
     use super::{DEFAULT_KG_FILENAME, MempalaceConfig};
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn init_writes_default_config() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempdir().unwrap();
         let config_dir = tmp.path().join(".mempalace");
         let config = MempalaceConfig::load_with_dir(&config_dir).unwrap();
@@ -317,19 +317,27 @@ mod tests {
         let path = config.init().unwrap();
 
         assert!(path.exists());
+        assert_eq!(config.palace_path(), config_dir.join("palace"));
         assert!(config.palace_path().exists());
         assert_eq!(config.model_cache_path(), config_dir.join("models"));
     }
 
     #[test]
-    fn env_override_wins() {
+    fn env_override_wins_and_ignores_empty_values() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempdir().unwrap();
         let env_path = tmp.path().join("from_env");
+        let config_dir = tmp.path().join(".mempalace");
+        let config = MempalaceConfig::load_with_dir(&config_dir).unwrap();
+
+        unsafe {
+            std::env::set_var("MEMPALACE_PALACE_PATH", "");
+        }
+        assert_eq!(config.palace_path(), config_dir.join("palace"));
+
         unsafe {
             std::env::set_var("MEMPALACE_PALACE_PATH", &env_path);
         }
-
-        let config = MempalaceConfig::load_with_dir(tmp.path().join(".mempalace")).unwrap();
         assert_eq!(config.palace_path(), env_path);
 
         unsafe {
