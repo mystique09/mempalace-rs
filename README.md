@@ -97,13 +97,13 @@ cargo run --bin mempalace-mcp
 | Command | What it does |
 | --- | --- |
 | `init [DIR]` | Creates global config if needed, optionally writes a project `mempalace.yml`, and runs first-time onboarding in interactive terminals |
-| `status` | Prints total drawer count, store path, KG path, and room counts by wing |
+| `status` | Prints total drawer count, store path, KG path, embedding health fields (`embedding_model`, `configured_model`, `embedding_dim`, `embedding_representation`, `mismatched_embedding_rows`), a repair warning if mismatched rows exist, and room counts by wing |
 | `search <QUERY> [SCOPE]` | Runs content-aware hybrid semantic search with optional wing, room, score, and reference-time filters; when no explicit wing is supplied, the CLI can infer one from `SCOPE` or the current project root |
 | `mine <DIR>` | Scans text-like project files, skips common binary/media/archive formats, chunks them into drawers, and writes them into a wing |
 | `sync agent-sessions` | Incrementally imports configured Codex conversations, Claude conversations, and Claude durable memory with source-specific filtering and checkpoints |
 | `compress` | Reads stored drawers and emits lossy AAAK summaries, either to stdout (`--dry-run`) or to a generated output file |
 | `migrate` | Migrates drawers from a legacy ChromaDB SQLite database into the current SQLite store |
-| `remine` | Atomically re-embeds existing drawers with the configured model (potion-code-16M-v2 by default) |
+| `remine` | Atomically re-embeds existing drawers with the configured model (potion-code-16M-v2 by default); pass `--mismatched` to re-embed only rows with wrong embedding byte lengths, or `--dry-run` to report health/counts without writing |
 | `tool <MCP_TOOL>` | Exposes the Rust MCP tool surface through the CLI and prints MCP-style JSON for automation, skills, and agent fallback |
 
 Useful flags:
@@ -118,6 +118,8 @@ Useful flags:
 - `search --all-wings` disables implicit wing narrowing.
 - `search --min-score <COSINE>` filters results by their original-query cosine similarity without changing fused ranking.
 - `search --as-of <TIME>` supplies the reference time for relative phrases such as `10 days ago`; RFC3339, `YYYY-MM-DD`, and LongMemEval date strings are accepted.
+- `remine --mismatched` re-embeds only drawers whose stored embedding byte length mismatches the configured model dimension (optional `--wing <WING>` scope; cannot replace a full `remine` when changing embedding model or representation).
+- `remine --dry-run` reports model metadata and store-wide drawer/mismatched counts without modifying the store.
 - `tool add_drawer --content-kind <KIND>` files an explicit `code`, `conversation`, `documentation`, `diary`, `prose`, or `unknown` kind. Manual additions default to `unknown` for compatibility.
 - `tool --help` lists the mirrored tool names, and `tool <name> --help` shows the tool-specific flags.
 
@@ -147,6 +149,7 @@ Environment variables:
 
 - `MEMPALACE_PALACE_PATH`
 - `MEMPAL_PALACE_PATH`
+- `MEMPALACE_VECTOR_CACHE_MAX_MB` - caps the bounded in-memory vector cache (default `256` MiB). The warm cache is enabled by default in `mempalace-mcp` and disabled by default in single-shot CLI commands. If the estimated dense buffer exceeds the limit, search falls back cleanly to the streaming SQLite scan.
 
 ### Agent-session synchronization
 
@@ -207,7 +210,7 @@ an entire extracted transcript in RAM.
 
 If the chosen palace path contains a legacy `chroma.sqlite3`, use `mempalace-rs migrate --from <path>` to import drawers into the current SQLite store.
 
-Search streams exact cosine comparisons through a bounded candidate heap and independently retrieves indexed FTS5/BM25 candidates. Every drawer persists a content kind: `code`, `conversation`, `documentation`, `diary`, `prose`, or `unknown`; legacy rows are conservatively backfilled from their wing, room, and source path when possible. Unrecognized and manually filed `unknown` content stays neutral instead of receiving code-only treatment. The original dense query remains shared across all kinds, while bounded code query views apply only to explicit code candidates and scaffold-stripped recall views apply to all non-code candidates. Candidate-aware reranking scopes identifier/path evidence to code, heading/path evidence to documentation, role-labelled retrieval text to conversations, and reliable reference-time evidence to dated memories. Weighted reciprocal-rank fusion combines the channels without a process-local HNSW index. Results expose fused `relevance` for ordering and original-query cosine `similarity` for duplicate thresholds.
+Search uses exact cosine similarity over normalized vectors (through a bounded warm in-memory vector cache in `mempalace-mcp` or a streaming SQLite scan in the CLI) and independently retrieves indexed FTS5/BM25 candidates. Every drawer persists a content kind: `code`, `conversation`, `documentation`, `diary`, `prose`, or `unknown`; legacy rows are conservatively backfilled from their wing, room, and source path when possible. Unrecognized and manually filed `unknown` content stays neutral instead of receiving code-only treatment. The original dense query remains shared across all kinds, while bounded code query views apply only to explicit code candidates and scaffold-stripped recall views apply to all non-code candidates. Candidate-aware reranking scopes identifier/path evidence to code, heading/path evidence to documentation, role-labelled retrieval text to conversations, and reliable reference-time evidence to dated memories. Weighted reciprocal-rank fusion combines the channels without a process-local HNSW index. Results expose fused `relevance` for ordering and original-query cosine `similarity` for duplicate thresholds.
 
 The content-aware embedding representation is versioned in store metadata as `content-kind-v3`. Code embeds bounded source, language/symbol, and split-identifier context. Production mining gives conversations stable session and role context, documentation title/heading context, diaries date/agent/topic context, and prose a compact source path, while returned content remains verbatim. Existing stores using an older representation must run one full `mempalace-rs remine`; search refuses to mix incompatible vectors silently. Delete and mine source-backed wings again to generate the new derived retrieval context or structural chunk boundaries; `remine` only recomputes vectors from metadata and retrieval text already stored in each drawer.
 
@@ -242,11 +245,12 @@ The same Rust implementation is also available through the CLI as `mempalace-rs 
 
 `mempalace_search` accepts optional `wing`, `room`, and `as_of` fields and returns each result's `content_kind`. `mempalace_add_drawer` accepts an optional `content_kind`; `mempalace_diary_write` always stores `diary`.
 
-`mempalace_status` also returns the embedded memory protocol and AAAK dialect guidance so an MCP client can learn the expected usage pattern on connect.
+`mempalace_status` also returns embedding health fields (`embedding_model`, `configured_model`, `embedding_dim`, `embedding_representation`, `mismatched_embedding_rows`, `vector_cache_enabled`, `vector_cache_rows`), a `warning` field advising `mempalace-rs remine --mismatched` when mismatched rows are detected, and the embedded memory protocol and AAAK dialect guidance so an MCP client can learn the expected usage pattern on connect.
 
 When one or more agent-session sources are enabled, the MCP process starts its
-incremental sync task only after the stdio service is ready. Synchronization
-uses stderr for diagnostics so stdout remains a valid MCP transport.
+incremental sync task only after the stdio service is ready and shuts it down
+cooperatively (with a bounded timeout before falling back to abort).
+Synchronization uses stderr for diagnostics so stdout remains a valid MCP transport.
 
 ## Development
 
@@ -257,6 +261,15 @@ cargo fmt --all
 cargo check --workspace
 cargo test --workspace
 cargo run --bin mempalace-rs -- --help
+```
+
+Formal verification (Spock specs and Rust conformance tests):
+
+```bash
+spock fmt --check spec/
+spock lint spec/
+spock check
+cargo test --workspace --test 'spock_*'
 ```
 
 The Rust LongMemEval adapter exercises the real SQLite store and embedding

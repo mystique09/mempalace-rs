@@ -59,15 +59,24 @@ cargo run --bin mempalace-rs -- --help
 
 For CLI changes, verify the relevant `--help` output. For mining, config, AAAK, or storage changes, prefer the crate-level tests in the crate you modified.
 
+Formal verification commands:
+
+```bash
+spock fmt --check spec/
+spock lint spec/
+spock check
+cargo test --workspace --test 'spock_*'
+```
+
 ## Implementation Notes
 
 - `init` can run an interactive onboarding flow unless `--no-onboarding` is passed. That flow writes config, people maps, critical facts, and AAAK entity files under `~/.mempalace/`.
 - `mine` skips common build and cache directories, skips noisy data files by default, uses the first project path segment as the room, and deduplicates by `source_file`.
 - `search` can infer the wing from an explicit scope path or from the current working directory when it looks like a project root.
-- Search streams exact cosine comparisons through a bounded top-k heap and fuses them with an independent FTS5 ranking; do not reintroduce a process-local vector index.
+- Search computes exact cosine comparisons against normalized vectors (via the bounded warm in-memory vector cache enabled in `mempalace-mcp`, capped by `MEMPALACE_VECTOR_CACHE_MAX_MB` defaulting to 256 MiB, or via streaming SQLite scan in single-shot CLI commands) and fuses them with an independent FTS5 ranking; do not introduce an approximate HNSW vector index.
 - Rust mining uses Tree-sitter structural chunks and stores enriched embedding text separately from verbatim drawer content. Other code uses line-aligned chunks; non-code keeps the text chunker.
 - The default embedding model is `minishlab/potion-code-16M-v2`. Stored model metadata must match the configured model; use a full `remine` to change it.
-- `remine` recomputes vectors for existing drawers but does not rechunk files. Delete and mine a wing again when adopting new structural chunking behavior.
+- `remine` recomputes vectors for existing drawers but does not rechunk files. Delete and mine a wing again when adopting new structural chunking behavior. Use `remine --mismatched` to surgically re-embed only rows whose stored embedding blob byte length mismatches the model dimension (and `remine --dry-run` to inspect health/counts without writing).
 - Agent-session synchronization is opt-in in global config. Run the manual first backfill for each canonical source root before relying on MCP background polling; unchanged JSONL files are skipped, active files resume from complete-line checkpoints, large files are committed in bounded batches, and raw Codex/Claude logs must not be sent through the generic miner.
 - `compress` is lossy. Keep the docs and code comments explicit about that.
 - The knowledge graph exists in Rust as a library and MCP tool set even though there are no Rust CLI subcommands for it yet.

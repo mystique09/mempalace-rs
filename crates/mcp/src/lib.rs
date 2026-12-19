@@ -1,14 +1,20 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use chrono::Utc;
 use mempalace_core::{
     AgentSessionSelection, AgentSessionSyncOptions, AgentSessionsConfig, ContentKind, Drawer,
-    DrawerMetadata, KnowledgeGraph, MemoryStore, MempalaceConfig, RetrievalContext, SearchQuery,
-    retrieval_text_for_content, sync_agent_sessions,
+    DrawerMetadata, KnowledgeGraph, MemoryStore, MempalaceConfig, RetrievalContext,
+    RoomGraphSummary, SearchQuery, StoreHealth, retrieval_text_for_content,
+    sync_agent_sessions_cancellable,
 };
 use mempalace_store::SqliteMemoryStore;
 use rmcp::{
@@ -21,6 +27,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 const PALACE_PROTOCOL: &str = r#"IMPORTANT - MemPalace Memory Protocol:
@@ -65,8 +72,25 @@ struct AppContext {
 struct GraphNode {
     wings: BTreeSet<String>,
     halls: BTreeSet<String>,
-    dates: BTreeSet<String>,
+    latest_date: Option<String>,
     count: usize,
+}
+
+struct BackgroundSyncHandle {
+    cancel: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BackgroundSyncHandle {
+    async fn shutdown(self, timeout: Duration) {
+        self.cancel.store(true, Ordering::Release);
+        self.notify.notify_one();
+        let abort_handle = self.task.abort_handle();
+        if tokio::time::timeout(timeout, self.task).await.is_err() {
+            abort_handle.abort();
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -203,7 +227,8 @@ impl McpServer {
         fs::create_dir_all(&model_cache_path)?;
 
         let store =
-            SqliteMemoryStore::new(&palace_root, &model_cache_path, model_override.as_deref())?;
+            SqliteMemoryStore::new(&palace_root, &model_cache_path, model_override.as_deref())?
+                .with_vector_cache(true);
         let graph = KnowledgeGraph::new(knowledge_graph_path)?;
 
         Ok(Self {
@@ -224,34 +249,66 @@ impl McpServer {
         let background = background_server.spawn_background_session_sync();
         service.waiting().await?;
         if let Some(background) = background {
-            background.abort();
+            background.shutdown(Duration::from_secs(2)).await;
         }
         Ok(())
     }
 
-    fn spawn_background_session_sync(&self) -> Option<tokio::task::JoinHandle<()>> {
+    fn spawn_background_session_sync(&self) -> Option<BackgroundSyncHandle> {
         if !background_session_sync_enabled(&self.app.agent_sessions) {
             return None;
         }
 
         let store = self.app.store.clone();
         let config = self.app.agent_sessions.clone();
-        Some(tokio::spawn(async move {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let task_cancel = Arc::clone(&cancel);
+        let task_notify = Arc::clone(&notify);
+        let task = tokio::spawn(async move {
             let mut backfill_notice_emitted = false;
-            if config.sync_on_start {
-                backfill_notice_emitted =
-                    run_background_session_sync(&store, &config, backfill_notice_emitted).await;
+            if config.sync_on_start && !task_cancel.load(Ordering::Acquire) {
+                backfill_notice_emitted = run_background_session_sync(
+                    &store,
+                    &config,
+                    backfill_notice_emitted,
+                    &task_cancel,
+                )
+                .await;
             }
-            if config.interval_seconds == 0 {
+            if config.interval_seconds == 0 || task_cancel.load(Ordering::Acquire) {
                 return;
             }
-            let interval = std::time::Duration::from_secs(config.interval_seconds.max(1));
+            let interval = Duration::from_secs(config.interval_seconds.max(1));
             loop {
-                tokio::time::sleep(interval).await;
-                backfill_notice_emitted |=
-                    run_background_session_sync(&store, &config, backfill_notice_emitted).await;
+                if task_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    () = task_notify.notified() => {
+                        if task_cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                }
+                if task_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                backfill_notice_emitted |= run_background_session_sync(
+                    &store,
+                    &config,
+                    backfill_notice_emitted,
+                    &task_cancel,
+                )
+                .await;
             }
-        }))
+        });
+        Some(BackgroundSyncHandle {
+            cancel,
+            notify,
+            task,
+        })
     }
 
     pub async fn tool_status(&self) -> Result<Value, String> {
@@ -259,6 +316,12 @@ impl McpServer {
             .app
             .store
             .status()
+            .await
+            .map_err(|error| error.to_string())?;
+        let health = self
+            .app
+            .store
+            .health()
             .await
             .map_err(|error| error.to_string())?;
         let room_counts = self
@@ -275,14 +338,13 @@ impl McpServer {
             *rooms.entry(room.room).or_insert(0) += room.total_drawers;
         }
 
-        Ok(json!({
-            "total_drawers": status.total_drawers,
-            "wings": wings,
-            "rooms": rooms,
-            "palace_path": self.app.palace_root.display().to_string(),
-            "protocol": PALACE_PROTOCOL,
-            "aaak_dialect": AAAK_SPEC,
-        }))
+        Ok(status_response(
+            status.total_drawers,
+            wings,
+            rooms,
+            &self.app.palace_root,
+            health,
+        ))
     }
 
     pub async fn tool_list_wings(&self) -> Result<Value, String> {
@@ -507,6 +569,18 @@ impl McpServer {
         }))
     }
 
+    async fn run_graph_blocking<T, F>(&self, operation: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(KnowledgeGraph) -> mempalace_core::Result<T> + Send + 'static,
+    {
+        let graph = self.app.graph.clone();
+        tokio::task::spawn_blocking(move || operation(graph))
+            .await
+            .map_err(|error| format!("knowledge graph task failed: {error}"))?
+            .map_err(|error| error.to_string())
+    }
+
     pub async fn tool_kg_query(
         &self,
         entity: String,
@@ -514,11 +588,13 @@ impl McpServer {
         direction: String,
     ) -> Result<Value, String> {
         let direction = normalize_direction(&direction);
+        let query_entity = entity.clone();
+        let query_as_of = as_of.clone();
         let facts = self
-            .app
-            .graph
-            .query_entity(&entity, as_of.as_deref(), &direction)
-            .map_err(|error| error.to_string())?;
+            .run_graph_blocking(move |graph| {
+                graph.query_entity(&query_entity, query_as_of.as_deref(), &direction)
+            })
+            .await?;
         let count = facts.len();
         Ok(json!({
             "entity": entity,
@@ -536,25 +612,26 @@ impl McpServer {
         valid_from: Option<String>,
         source_closet: Option<String>,
     ) -> Result<Value, String> {
+        let fact = format!("{subject} -> {predicate} -> {object}");
         let triple_id = self
-            .app
-            .graph
-            .add_triple(
-                &subject,
-                &predicate,
-                &object,
-                valid_from.as_deref(),
-                None,
-                1.0,
-                source_closet.as_deref(),
-                None,
-            )
-            .map_err(|error| error.to_string())?;
+            .run_graph_blocking(move |graph| {
+                graph.add_triple(
+                    &subject,
+                    &predicate,
+                    &object,
+                    valid_from.as_deref(),
+                    None,
+                    1.0,
+                    source_closet.as_deref(),
+                    None,
+                )
+            })
+            .await?;
 
         Ok(json!({
             "success": true,
             "triple_id": triple_id,
-            "fact": format!("{subject} -> {predicate} -> {object}"),
+            "fact": fact,
         }))
     }
 
@@ -565,33 +642,34 @@ impl McpServer {
         object: String,
         ended: Option<String>,
     ) -> Result<Value, String> {
-        self.app
-            .graph
-            .invalidate(&subject, &predicate, &object, ended.as_deref())
-            .map_err(|error| error.to_string())?;
+        let fact = format!("{subject} -> {predicate} -> {object}");
+        let ended_label = ended.clone().unwrap_or_else(|| "today".to_owned());
+        self.run_graph_blocking(move |graph| {
+            graph.invalidate(&subject, &predicate, &object, ended.as_deref())
+        })
+        .await?;
         Ok(json!({
             "success": true,
-            "fact": format!("{subject} -> {predicate} -> {object}"),
-            "ended": ended.unwrap_or_else(|| "today".to_owned()),
+            "fact": fact,
+            "ended": ended_label,
         }))
     }
 
     pub async fn tool_kg_timeline(&self, entity: Option<String>) -> Result<Value, String> {
+        let entity_label = entity.clone().unwrap_or_else(|| "all".to_owned());
         let timeline = self
-            .app
-            .graph
-            .timeline(entity.as_deref())
-            .map_err(|error| error.to_string())?;
+            .run_graph_blocking(move |graph| graph.timeline(entity.as_deref()))
+            .await?;
         let count = timeline.len();
         Ok(json!({
-            "entity": entity.clone().unwrap_or_else(|| "all".to_owned()),
+            "entity": entity_label,
             "timeline": timeline,
             "count": count,
         }))
     }
 
     pub async fn tool_kg_stats(&self) -> Result<Value, String> {
-        let stats = self.app.graph.stats().map_err(|error| error.to_string())?;
+        let stats = self.run_graph_blocking(|graph| graph.stats()).await?;
         serde_json::to_value(stats).map_err(|error| error.to_string())
     }
 
@@ -653,36 +731,13 @@ impl McpServer {
         last_n: usize,
     ) -> Result<Value, String> {
         let wing = format!("wing_{}", slugify(&agent_name));
-        let mut drawers = self
+        let (drawers, total) = self
             .app
             .store
-            .list_drawers(Some(&wing))
+            .diary_drawers(&wing, last_n)
             .await
             .map_err(|error| error.to_string())?;
-        drawers.retain(|drawer| drawer.metadata.room == "diary");
-        drawers.sort_by(|a, b| b.metadata.filed_at.cmp(&a.metadata.filed_at));
-
-        let total = drawers.len();
-        let entries = drawers
-            .into_iter()
-            .take(last_n)
-            .map(|drawer| {
-                json!({
-                    "date": drawer.metadata.filed_at.as_deref().map(short_date).unwrap_or_default(),
-                    "timestamp": drawer.metadata.filed_at,
-                    "topic": drawer.metadata.source_file.as_deref().and_then(diary_topic).unwrap_or("general"),
-                    "content": drawer.content,
-                })
-            })
-            .collect::<Vec<_>>();
-        let showing = entries.len();
-
-        Ok(json!({
-            "agent": agent_name,
-            "entries": entries,
-            "total": total,
-            "showing": showing,
-        }))
+        Ok(diary_read_response(agent_name, drawers, total))
     }
 
     pub async fn tool_traverse(
@@ -691,66 +746,7 @@ impl McpServer {
         max_hops: usize,
     ) -> Result<Value, String> {
         let (nodes, _) = self.build_graph().await?;
-        let Some(start) = nodes.get(&start_room) else {
-            return Ok(json!({
-                "error": format!("Room '{start_room}' not found"),
-                "suggestions": fuzzy_match(&start_room, &nodes),
-            }));
-        };
-
-        let mut visited = HashSet::from([start_room.clone()]);
-        let mut results = vec![json!({
-            "room": start_room.clone(),
-            "wings": start.wings.iter().cloned().collect::<Vec<_>>(),
-            "halls": start.halls.iter().cloned().collect::<Vec<_>>(),
-            "count": start.count,
-            "hop": 0,
-        })];
-
-        let mut frontier = vec![(start_room, 0usize)];
-        while let Some((current_room, depth)) = frontier.first().cloned() {
-            frontier.remove(0);
-            if depth >= max_hops {
-                continue;
-            }
-
-            let current = nodes.get(&current_room).expect("visited room should exist");
-            for (room, data) in &nodes {
-                if visited.contains(room) {
-                    continue;
-                }
-
-                let shared = current
-                    .wings
-                    .intersection(&data.wings)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if shared.is_empty() {
-                    continue;
-                }
-
-                visited.insert(room.clone());
-                results.push(json!({
-                    "room": room,
-                    "wings": data.wings.iter().cloned().collect::<Vec<_>>(),
-                    "halls": data.halls.iter().cloned().collect::<Vec<_>>(),
-                    "count": data.count,
-                    "hop": depth + 1,
-                    "connected_via": shared,
-                }));
-                if depth + 1 < max_hops {
-                    frontier.push((room.clone(), depth + 1));
-                }
-            }
-        }
-
-        results.sort_by_key(|value| {
-            (
-                value.get("hop").and_then(Value::as_u64).unwrap_or(0),
-                std::cmp::Reverse(value.get("count").and_then(Value::as_u64).unwrap_or(0)),
-            )
-        });
-        Ok(json!(results))
+        Ok(traverse_graph(&nodes, &start_room, max_hops))
     }
 
     pub async fn tool_find_tunnels(
@@ -759,112 +755,270 @@ impl McpServer {
         wing_b: Option<String>,
     ) -> Result<Value, String> {
         let (nodes, _) = self.build_graph().await?;
-        let mut tunnels = Vec::new();
-
-        for (room, data) in nodes {
-            if data.wings.len() < 2 {
-                continue;
-            }
-            if wing_a
-                .as_ref()
-                .is_some_and(|wing| !data.wings.contains(wing))
-            {
-                continue;
-            }
-            if wing_b
-                .as_ref()
-                .is_some_and(|wing| !data.wings.contains(wing))
-            {
-                continue;
-            }
-
-            tunnels.push(json!({
-                "room": room,
-                "wings": data.wings.into_iter().collect::<Vec<_>>(),
-                "halls": data.halls.into_iter().collect::<Vec<_>>(),
-                "count": data.count,
-                "recent": data.dates.last().cloned().unwrap_or_default(),
-            }));
-        }
-
-        tunnels.sort_by_key(|value| {
-            std::cmp::Reverse(value.get("count").and_then(Value::as_u64).unwrap_or(0))
-        });
-        tunnels.truncate(50);
-        Ok(json!(tunnels))
+        Ok(find_tunnels_in_graph(
+            nodes,
+            wing_a.as_deref(),
+            wing_b.as_deref(),
+        ))
     }
 
     pub async fn tool_graph_stats(&self) -> Result<Value, String> {
         let (nodes, total_edges) = self.build_graph().await?;
-        let tunnel_rooms = nodes.values().filter(|data| data.wings.len() >= 2).count();
-        let mut rooms_per_wing = BTreeMap::<String, usize>::new();
-        let mut top_tunnels = Vec::new();
-
-        for (room, data) in &nodes {
-            for wing in &data.wings {
-                *rooms_per_wing.entry(wing.clone()).or_insert(0) += 1;
-            }
-            if data.wings.len() >= 2 {
-                top_tunnels.push(json!({
-                    "room": room,
-                    "wings": data.wings.iter().cloned().collect::<Vec<_>>(),
-                    "count": data.count,
-                }));
-            }
-        }
-
-        top_tunnels.sort_by_key(|value| {
-            std::cmp::Reverse(
-                value
-                    .get("wings")
-                    .and_then(Value::as_array)
-                    .map(|wings| wings.len())
-                    .unwrap_or(0),
-            )
-        });
-        top_tunnels.truncate(10);
-
-        Ok(json!({
-            "total_rooms": nodes.len(),
-            "tunnel_rooms": tunnel_rooms,
-            "total_edges": total_edges,
-            "rooms_per_wing": rooms_per_wing,
-            "top_tunnels": top_tunnels,
-        }))
+        Ok(graph_stats_from_graph(&nodes, total_edges))
     }
 
     async fn build_graph(&self) -> Result<(BTreeMap<String, GraphNode>, usize), String> {
-        let drawers = self
+        let summaries = self
             .app
             .store
-            .list_drawers(None)
+            .room_graph_summaries()
             .await
             .map_err(|error| error.to_string())?;
-        let mut nodes = BTreeMap::<String, GraphNode>::new();
-
-        for drawer in drawers {
-            let room = drawer.metadata.room.clone();
-            if room.is_empty() || room == "general" {
-                continue;
-            }
-            let node = nodes.entry(room).or_default();
-            node.wings.insert(drawer.metadata.wing.clone());
-            if let Some(date) = drawer.metadata.filed_at.as_deref().map(short_date) {
-                node.dates.insert(date);
-            }
-            node.count += 1;
-        }
-
-        let mut total_edges = 0usize;
-        for data in nodes.values() {
-            let wings = data.wings.len();
-            if wings >= 2 {
-                total_edges += wings * (wings - 1) / 2;
-            }
-        }
-
-        Ok((nodes, total_edges))
+        Ok(build_graph_from_summaries(summaries))
     }
+}
+
+fn status_response(
+    total_drawers: usize,
+    wings: BTreeMap<String, usize>,
+    rooms: BTreeMap<String, usize>,
+    palace_root: &Path,
+    health: StoreHealth,
+) -> Value {
+    let mut payload = json!({
+        "total_drawers": total_drawers,
+        "wings": wings,
+        "rooms": rooms,
+        "palace_path": palace_root.display().to_string(),
+        "protocol": PALACE_PROTOCOL,
+        "aaak_dialect": AAAK_SPEC,
+        "embedding_model": health.embedding_model,
+        "configured_model": health.configured_model,
+        "embedding_dim": health.embedding_dim,
+        "embedding_representation": health.embedding_representation,
+        "mismatched_embedding_rows": health.mismatched_embedding_rows,
+        "vector_cache_enabled": health.vector_cache_enabled,
+        "vector_cache_rows": health.vector_cache_rows,
+    });
+    if health.mismatched_embedding_rows > 0
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert(
+            "warning".to_owned(),
+            json!(format!(
+                "{} drawer(s) have mismatched embedding dimensions; run `mempalace-rs remine --mismatched` to repair them.",
+                health.mismatched_embedding_rows
+            )),
+        );
+    }
+    payload
+}
+
+fn diary_read_response(agent_name: String, drawers: Vec<Drawer>, total: usize) -> Value {
+    let entries = drawers
+        .into_iter()
+        .map(|drawer| {
+            json!({
+                "date": drawer.metadata.filed_at.as_deref().map(short_date).unwrap_or_default(),
+                "timestamp": drawer.metadata.filed_at,
+                "topic": drawer.metadata.source_file.as_deref().and_then(diary_topic).unwrap_or("general"),
+                "content": drawer.content,
+            })
+        })
+        .collect::<Vec<_>>();
+    let showing = entries.len();
+
+    json!({
+        "agent": agent_name,
+        "entries": entries,
+        "total": total,
+        "showing": showing,
+    })
+}
+
+fn build_graph_from_summaries(
+    summaries: Vec<RoomGraphSummary>,
+) -> (BTreeMap<String, GraphNode>, usize) {
+    let mut nodes = BTreeMap::<String, GraphNode>::new();
+
+    for summary in summaries {
+        if summary.room.is_empty() || summary.room == "general" {
+            continue;
+        }
+        let node = nodes.entry(summary.room).or_default();
+        node.wings.insert(summary.wing);
+        if let Some(date) = summary.latest_date.as_deref() {
+            let short = short_date(date);
+            if !short.is_empty()
+                && node
+                    .latest_date
+                    .as_deref()
+                    .is_none_or(|current| short.as_str() > current)
+            {
+                node.latest_date = Some(short);
+            }
+        }
+        node.count += summary.count;
+    }
+
+    let mut total_edges = 0usize;
+    for data in nodes.values() {
+        let wings = data.wings.len();
+        if wings >= 2 {
+            total_edges += wings * (wings - 1) / 2;
+        }
+    }
+
+    (nodes, total_edges)
+}
+
+fn traverse_graph(nodes: &BTreeMap<String, GraphNode>, start_room: &str, max_hops: usize) -> Value {
+    let Some(start) = nodes.get(start_room) else {
+        return json!({
+            "error": format!("Room '{start_room}' not found"),
+            "suggestions": fuzzy_match(start_room, nodes),
+        });
+    };
+
+    let mut wing_to_rooms = BTreeMap::<&str, Vec<&str>>::new();
+    for (room, data) in nodes {
+        for wing in &data.wings {
+            wing_to_rooms
+                .entry(wing.as_str())
+                .or_default()
+                .push(room.as_str());
+        }
+    }
+
+    let mut visited = HashSet::from([start_room]);
+    let mut results = vec![json!({
+        "room": start_room,
+        "wings": start.wings.iter().cloned().collect::<Vec<_>>(),
+        "halls": start.halls.iter().cloned().collect::<Vec<_>>(),
+        "count": start.count,
+        "hop": 0,
+    })];
+
+    let mut frontier = VecDeque::from([(start_room, 0usize)]);
+    while let Some((current_room, depth)) = frontier.pop_front() {
+        if depth >= max_hops {
+            continue;
+        }
+
+        let Some(current) = nodes.get(current_room) else {
+            continue;
+        };
+        let mut neighbor_shared = BTreeMap::<&str, Vec<&str>>::new();
+        for wing in &current.wings {
+            let Some(neighbors) = wing_to_rooms.get(wing.as_str()) else {
+                continue;
+            };
+            for &room in neighbors {
+                if visited.contains(room) {
+                    continue;
+                }
+                neighbor_shared.entry(room).or_default().push(wing.as_str());
+            }
+        }
+
+        for (room, shared) in neighbor_shared {
+            let Some(data) = nodes.get(room) else {
+                continue;
+            };
+            visited.insert(room);
+            results.push(json!({
+                "room": room,
+                "wings": data.wings.iter().cloned().collect::<Vec<_>>(),
+                "halls": data.halls.iter().cloned().collect::<Vec<_>>(),
+                "count": data.count,
+                "hop": depth + 1,
+                "connected_via": shared,
+            }));
+            if depth + 1 < max_hops {
+                frontier.push_back((room, depth + 1));
+            }
+        }
+    }
+
+    results.sort_by_key(|value| {
+        (
+            value.get("hop").and_then(Value::as_u64).unwrap_or(0),
+            std::cmp::Reverse(value.get("count").and_then(Value::as_u64).unwrap_or(0)),
+        )
+    });
+    json!(results)
+}
+
+fn find_tunnels_in_graph(
+    nodes: BTreeMap<String, GraphNode>,
+    wing_a: Option<&str>,
+    wing_b: Option<&str>,
+) -> Value {
+    let mut tunnels = Vec::new();
+
+    for (room, data) in nodes {
+        if data.wings.len() < 2 {
+            continue;
+        }
+        if wing_a.is_some_and(|wing| !data.wings.contains(wing)) {
+            continue;
+        }
+        if wing_b.is_some_and(|wing| !data.wings.contains(wing)) {
+            continue;
+        }
+
+        tunnels.push(json!({
+            "room": room,
+            "wings": data.wings.into_iter().collect::<Vec<_>>(),
+            "halls": data.halls.into_iter().collect::<Vec<_>>(),
+            "count": data.count,
+            "recent": data.latest_date.unwrap_or_default(),
+        }));
+    }
+
+    tunnels.sort_by_key(|value| {
+        std::cmp::Reverse(value.get("count").and_then(Value::as_u64).unwrap_or(0))
+    });
+    tunnels.truncate(50);
+    json!(tunnels)
+}
+
+fn graph_stats_from_graph(nodes: &BTreeMap<String, GraphNode>, total_edges: usize) -> Value {
+    let tunnel_rooms = nodes.values().filter(|data| data.wings.len() >= 2).count();
+    let mut rooms_per_wing = BTreeMap::<String, usize>::new();
+    let mut top_tunnels = Vec::new();
+
+    for (room, data) in nodes {
+        for wing in &data.wings {
+            *rooms_per_wing.entry(wing.clone()).or_insert(0) += 1;
+        }
+        if data.wings.len() >= 2 {
+            top_tunnels.push(json!({
+                "room": room,
+                "wings": data.wings.iter().cloned().collect::<Vec<_>>(),
+                "count": data.count,
+            }));
+        }
+    }
+
+    top_tunnels.sort_by_key(|value| {
+        std::cmp::Reverse(
+            value
+                .get("wings")
+                .and_then(Value::as_array)
+                .map(|wings| wings.len())
+                .unwrap_or(0),
+        )
+    });
+    top_tunnels.truncate(10);
+
+    json!({
+        "total_rooms": nodes.len(),
+        "tunnel_rooms": tunnel_rooms,
+        "total_edges": total_edges,
+        "rooms_per_wing": rooms_per_wing,
+        "top_tunnels": top_tunnels,
+    })
 }
 
 fn background_session_sync_enabled(config: &AgentSessionsConfig) -> bool {
@@ -875,8 +1029,9 @@ async fn run_background_session_sync(
     store: &SqliteMemoryStore,
     config: &AgentSessionsConfig,
     backfill_notice_emitted: bool,
+    cancel: &Arc<AtomicBool>,
 ) -> bool {
-    match sync_agent_sessions(
+    match sync_agent_sessions_cancellable(
         store,
         config,
         AgentSessionSyncOptions {
@@ -884,6 +1039,7 @@ async fn run_background_session_sync(
             dry_run: false,
             allow_initial_backfill: false,
         },
+        Some(Arc::clone(cancel)),
     )
     .await
     {
@@ -1234,11 +1390,17 @@ fn fuzzy_match(query: &str, nodes: &BTreeMap<String, GraphNode>) -> Vec<String> 
 #[cfg(test)]
 mod tests {
     use super::{
-        GraphNode, McpServer, background_session_sync_enabled, diary_topic, excerpt, fuzzy_match,
-        slugify,
+        GraphNode, McpServer, background_session_sync_enabled, build_graph_from_summaries,
+        diary_read_response, diary_topic, excerpt, find_tunnels_in_graph, fuzzy_match,
+        graph_stats_from_graph, slugify, status_response, traverse_graph,
     };
-    use mempalace_core::AgentSessionsConfig;
+    use mempalace_core::{
+        AgentSessionsConfig, ContentKind, Drawer, DrawerMetadata, RoomGraphSummary, StoreHealth,
+    };
+    use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     #[test]
@@ -1275,13 +1437,270 @@ mod tests {
         server.app.agent_sessions.sync_on_start = true;
         server.app.agent_sessions.interval_seconds = 0;
 
-        let task = server
+        let handle = server
             .spawn_background_session_sync()
             .expect("enabled source should create a background task");
-        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+        tokio::time::timeout(Duration::from_secs(1), handle.task)
             .await
             .expect("run-once background sync must not block the server")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_session_sync_stops_cooperatively_on_shutdown() {
+        let tmp = tempdir().unwrap();
+        let palace = tmp.path().join("palace");
+        let mut server = McpServer::open_with_palace_and_model(
+            Some(palace),
+            Some(
+                tmp.path()
+                    .join("missing-model")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        server.app.agent_sessions.sources.codex.enabled = true;
+        server.app.agent_sessions.sources.codex.path = Some(tmp.path().join("missing-sessions"));
+        server.app.agent_sessions.sync_on_start = false;
+        server.app.agent_sessions.interval_seconds = 3600;
+
+        let handle = server
+            .spawn_background_session_sync()
+            .expect("enabled source should create a background task");
+        let start = std::time::Instant::now();
+        handle.shutdown(Duration::from_secs(2)).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "cooperative shutdown should wake and finish immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_status_reports_health_fields_on_empty_store() {
+        let tmp = tempdir().unwrap();
+        let palace = tmp.path().join("palace");
+        let server =
+            McpServer::open_with_palace_and_model(Some(palace), Some("custom-model".to_owned()))
+                .await
+                .unwrap();
+
+        let status = server.tool_status().await.unwrap();
+        assert_eq!(status["total_drawers"], 0);
+        assert_eq!(status["configured_model"], "custom-model");
+        assert_eq!(status["mismatched_embedding_rows"], 0);
+        assert_eq!(status["vector_cache_enabled"], true);
+        assert_eq!(status["vector_cache_rows"], 0);
+        assert!(status.get("embedding_model").is_some());
+        assert!(status.get("embedding_dim").is_some());
+        assert!(status.get("embedding_representation").is_some());
+        assert!(status.get("warning").is_none());
+    }
+
+    #[test]
+    fn status_response_emits_warning_when_mismatched_rows_exist() {
+        let health = StoreHealth {
+            embedding_model: Some("model-a".to_owned()),
+            configured_model: "model-a".to_owned(),
+            embedding_dim: Some(256),
+            embedding_representation: Some("content-kind-v3".to_owned()),
+            mismatched_embedding_rows: 3,
+            vector_cache_enabled: true,
+            vector_cache_rows: 12,
+        };
+        let payload = status_response(
+            15,
+            BTreeMap::from([("proj".to_owned(), 15)]),
+            BTreeMap::from([("src".to_owned(), 15)]),
+            Path::new("/tmp/palace"),
+            health,
+        );
+        assert_eq!(payload["embedding_model"], "model-a");
+        assert_eq!(payload["configured_model"], "model-a");
+        assert_eq!(payload["embedding_dim"], 256);
+        assert_eq!(payload["embedding_representation"], "content-kind-v3");
+        assert_eq!(payload["mismatched_embedding_rows"], 3);
+        assert_eq!(payload["vector_cache_enabled"], true);
+        assert_eq!(payload["vector_cache_rows"], 12);
+        let warning = payload["warning"].as_str().unwrap();
+        assert!(warning.contains("remine --mismatched"));
+        assert!(warning.contains("3"));
+    }
+
+    #[test]
+    fn graph_helpers_handle_bfs_hops_tunnels_and_stats() {
+        let summaries = vec![
+            RoomGraphSummary {
+                room: "general".to_owned(),
+                wing: "w1".to_owned(),
+                count: 99,
+                latest_date: Some("2026-04-01".to_owned()),
+            },
+            RoomGraphSummary {
+                room: "auth".to_owned(),
+                wing: "w1".to_owned(),
+                count: 4,
+                latest_date: Some("2026-02-01T10:00:00Z".to_owned()),
+            },
+            RoomGraphSummary {
+                room: "bridge".to_owned(),
+                wing: "w1".to_owned(),
+                count: 2,
+                latest_date: Some("2026-01-15".to_owned()),
+            },
+            RoomGraphSummary {
+                room: "bridge".to_owned(),
+                wing: "w2".to_owned(),
+                count: 3,
+                latest_date: Some("2026-03-10T12:00:00Z".to_owned()),
+            },
+            RoomGraphSummary {
+                room: "billing".to_owned(),
+                wing: "w2".to_owned(),
+                count: 5,
+                latest_date: Some("2026-03-01".to_owned()),
+            },
+            RoomGraphSummary {
+                room: "bridge".to_owned(),
+                wing: "w3".to_owned(),
+                count: 1,
+                latest_date: Some("2026-02-20".to_owned()),
+            },
+        ];
+
+        let (nodes, total_edges) = build_graph_from_summaries(summaries);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(total_edges, 3); // bridge spans w1, w2, w3 => 3 * 2 / 2
+
+        let traversed = traverse_graph(&nodes, "auth", 2);
+        assert_eq!(
+            traversed,
+            json!([
+                {
+                    "room": "auth",
+                    "wings": ["w1"],
+                    "halls": [],
+                    "count": 4,
+                    "hop": 0,
+                },
+                {
+                    "room": "bridge",
+                    "wings": ["w1", "w2", "w3"],
+                    "halls": [],
+                    "count": 6,
+                    "hop": 1,
+                    "connected_via": ["w1"],
+                },
+                {
+                    "room": "billing",
+                    "wings": ["w2"],
+                    "halls": [],
+                    "count": 5,
+                    "hop": 2,
+                    "connected_via": ["w2"],
+                },
+            ])
+        );
+
+        let missing = traverse_graph(&nodes, "bri", 2);
+        assert!(missing["error"].as_str().unwrap().contains("not found"));
+        assert_eq!(missing["suggestions"], json!(["bridge"]));
+
+        let stats = graph_stats_from_graph(&nodes, total_edges);
+        assert_eq!(stats["total_rooms"], 3);
+        assert_eq!(stats["tunnel_rooms"], 1);
+        assert_eq!(stats["total_edges"], 3);
+        assert_eq!(stats["rooms_per_wing"], json!({"w1": 2, "w2": 2, "w3": 1}));
+
+        let tunnels = find_tunnels_in_graph(nodes, Some("w1"), Some("w2"));
+        assert_eq!(tunnels.as_array().unwrap().len(), 1);
+        assert_eq!(tunnels[0]["room"], "bridge");
+        assert_eq!(tunnels[0]["count"], 6);
+        assert_eq!(tunnels[0]["recent"], "2026-03-10");
+    }
+
+    #[test]
+    fn diary_read_response_formats_entries_and_total() {
+        let drawers = vec![Drawer {
+            id: "d2".to_owned(),
+            content: "newest".to_owned(),
+            retrieval_text: None,
+            metadata: DrawerMetadata {
+                content_kind: ContentKind::Diary,
+                wing: "wing_codex".to_owned(),
+                room: "diary".to_owned(),
+                source_file: Some("diary/release".to_owned()),
+                chunk_index: 0,
+                added_by: "codex".to_owned(),
+                filed_at: Some("2026-04-02T08:00:00Z".to_owned()),
+            },
+        }];
+
+        let response = diary_read_response("codex".to_owned(), drawers, 5);
+        assert_eq!(response["agent"], "codex");
+        assert_eq!(response["total"], 5);
+        assert_eq!(response["showing"], 1);
+        assert_eq!(response["entries"][0]["date"], "2026-04-02");
+        assert_eq!(response["entries"][0]["topic"], "release");
+        assert_eq!(response["entries"][0]["content"], "newest");
+    }
+
+    #[tokio::test]
+    async fn tool_kg_operations_run_via_spawn_blocking() {
+        let tmp = tempdir().unwrap();
+        let palace = tmp.path().join("palace");
+        let server =
+            McpServer::open_with_palace_and_model(Some(palace), Some("missing-model".to_owned()))
+                .await
+                .unwrap();
+
+        let added = server
+            .tool_kg_add(
+                "Alice".to_owned(),
+                "works_on".to_owned(),
+                "MemPalace".to_owned(),
+                Some("2026-01-01".to_owned()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(added["success"], true);
+
+        let queried = server
+            .tool_kg_query(
+                "Alice".to_owned(),
+                Some("2026-02-01".to_owned()),
+                "both".to_owned(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queried["count"], 1);
+
+        let timeline = server
+            .tool_kg_timeline(Some("Alice".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(timeline["count"], 1);
+
+        let stats = server.tool_kg_stats().await.unwrap();
+        assert_eq!(stats["current_facts"], 1);
+
+        let invalidated = server
+            .tool_kg_invalidate(
+                "Alice".to_owned(),
+                "works_on".to_owned(),
+                "MemPalace".to_owned(),
+                Some("2026-03-01".to_owned()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalidated["success"], true);
+        assert_eq!(invalidated["ended"], "2026-03-01");
+
+        let stats_after = server.tool_kg_stats().await.unwrap();
+        assert_eq!(stats_after["current_facts"], 0);
+        assert_eq!(stats_after["expired_facts"], 1);
     }
 
     #[test]
@@ -1292,7 +1711,7 @@ mod tests {
             GraphNode {
                 wings: BTreeSet::new(),
                 halls: BTreeSet::new(),
-                dates: BTreeSet::new(),
+                latest_date: None,
                 count: 1,
             },
         );

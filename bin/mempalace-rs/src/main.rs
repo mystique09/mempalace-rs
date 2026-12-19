@@ -92,6 +92,9 @@ enum Command {
         wing: Option<String>,
         #[arg(long)]
         dry_run: bool,
+        /// Re-embed only drawers whose stored embedding byte length mismatches the model dimension.
+        #[arg(long)]
+        mismatched: bool,
     },
     DeleteWing {
         #[arg(long = "wing")]
@@ -451,9 +454,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
         }
-        Command::Remine { wing, dry_run } => {
+        Command::Remine {
+            wing,
+            dry_run,
+            mismatched,
+        } => {
             let app = open_context(cli.palace, cli.model.as_deref()).await?;
-            run_remine(&app, wing, dry_run).await?;
+            run_remine(&app, wing, dry_run, mismatched).await?;
         }
         Command::DeleteWing { wing } => {
             let app = open_context(cli.palace, cli.model.as_deref()).await?;
@@ -2022,11 +2029,37 @@ fn yaml_quote(value: &str) -> String {
 
 async fn print_status(app: &AppContext) -> Result<(), Box<dyn std::error::Error>> {
     let status = app.store.status().await?;
+    let health = app.store.health().await?;
     let room_counts = app.store.room_counts().await?;
 
     println!("drawers: {}", status.total_drawers);
     println!("store: {}", app.store_path.display());
     println!("kg: {}", app.graph.db_path().display());
+    println!(
+        "embedding_model: {}",
+        health.embedding_model.as_deref().unwrap_or("none")
+    );
+    println!("configured_model: {}", health.configured_model);
+    println!(
+        "embedding_dim: {}",
+        health
+            .embedding_dim
+            .map_or_else(|| "not loaded".to_owned(), |dim| dim.to_string())
+    );
+    println!(
+        "embedding_representation: {}",
+        health.embedding_representation.as_deref().unwrap_or("none")
+    );
+    println!(
+        "mismatched_embedding_rows: {}",
+        health.mismatched_embedding_rows
+    );
+    if health.mismatched_embedding_rows > 0 {
+        println!(
+            "warning: {} drawer(s) have mismatched embedding dimensions; run `mempalace-rs remine --mismatched` to repair them.",
+            health.mismatched_embedding_rows
+        );
+    }
 
     if room_counts.is_empty() {
         println!("rooms: none yet");
@@ -2160,6 +2193,7 @@ async fn run_remine(
     app: &AppContext,
     wing: Option<String>,
     dry_run: bool,
+    mismatched: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!();
     println!("{:=<55}", "");
@@ -2171,13 +2205,63 @@ async fn run_remine(
             .embedding_dim()
             .map_or_else(|| "not loaded".to_owned(), |dim| dim.to_string())
     );
+    if mismatched {
+        println!("  Mode: mismatched only");
+    }
     if dry_run {
         println!("  DRY RUN: true");
     }
 
-    let total = app.store.remine_all(wing.as_deref()).await?;
+    if dry_run {
+        let health = app.store.health().await?;
+        println!(
+            "  Embedding model: {}",
+            health.embedding_model.as_deref().unwrap_or("none")
+        );
+        println!("  Configured model: {}", health.configured_model);
+        println!(
+            "  Embedding representation: {}",
+            health.embedding_representation.as_deref().unwrap_or("none")
+        );
+        if mismatched {
+            if let Some(wing) = wing.as_deref() {
+                println!(
+                    "  Mismatched embedding rows: {} (store-wide; --wing '{wing}' filter is applied when running without --dry-run)",
+                    health.mismatched_embedding_rows
+                );
+            } else {
+                println!(
+                    "  Mismatched embedding rows: {}",
+                    health.mismatched_embedding_rows
+                );
+            }
+        } else {
+            let status = app.store.status().await?;
+            if let Some(wing) = wing.as_deref() {
+                println!(
+                    "  Total drawers: {} (store-wide; --wing '{wing}' filter is applied when running without --dry-run)",
+                    status.total_drawers
+                );
+            } else {
+                println!("  Total drawers: {}", status.total_drawers);
+            }
+        }
+        println!("  Dry run complete. No drawers re-embedded.");
+        println!("{:=<55}", "");
+        return Ok(());
+    }
+
+    let total = if mismatched {
+        app.store.remine_mismatched(wing.as_deref()).await?
+    } else {
+        app.store.remine_all(wing.as_deref()).await?
+    };
     if total == 0 {
-        println!("  No drawers to remine.");
+        if mismatched {
+            println!("  No mismatched drawers to remine.");
+        } else {
+            println!("  No drawers to remine.");
+        }
         return Ok(());
     }
 
@@ -2252,6 +2336,45 @@ mod tests {
         let cli = Cli::try_parse_from(["mempalace-rs", "init", "."]).unwrap();
         match cli.command {
             Command::Init { dir, .. } => assert_eq!(dir, Some(".".into())),
+            command => panic!("unexpected command parsed: {command:?}"),
+        }
+    }
+
+    #[test]
+    fn remine_accepts_mismatched_and_dry_run_flags() {
+        let cli = Cli::try_parse_from(["mempalace-rs", "remine", "--mismatched"]).unwrap();
+        match cli.command {
+            Command::Remine {
+                wing,
+                dry_run,
+                mismatched,
+            } => {
+                assert_eq!(wing, None);
+                assert!(!dry_run);
+                assert!(mismatched);
+            }
+            command => panic!("unexpected command parsed: {command:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mempalace-rs",
+            "remine",
+            "--mismatched",
+            "--dry-run",
+            "--wing",
+            "proj",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Remine {
+                wing,
+                dry_run,
+                mismatched,
+            } => {
+                assert_eq!(wing.as_deref(), Some("proj"));
+                assert!(dry_run);
+                assert!(mismatched);
+            }
             command => panic!("unexpected command parsed: {command:?}"),
         }
     }
@@ -2438,5 +2561,138 @@ mod tests {
         let entities = std::fs::read_to_string(tmp.path().join("entities.json")).unwrap();
         assert!(entities.contains("Riley"));
         assert!(entities.contains("Lantern"));
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_read_health_graph_summaries_and_diary_from_sqlite() {
+        let tmp = tempdir().unwrap();
+        let palace = tmp.path().join("palace");
+        let server = mempalace_mcp::McpServer::open_with_palace_and_model(
+            Some(palace.clone()),
+            Some("missing-model".to_owned()),
+        )
+        .await
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(palace.join("store.sqlite3")).unwrap();
+        let vec_2 = vec![0_u8; 8]; // 2 f32s
+        let vec_4 = vec![0_u8; 16]; // 4 f32s (majority mismatch)
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO drawers (id, content, retrieval_text, content_kind, wing, room, source_file, chunk_index, added_by, filed_at, embedding)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, 0, 'test', ?7, ?8)",
+            )
+            .unwrap();
+        for row in [
+            (
+                "d1",
+                "first entry",
+                "diary",
+                "wing_codex",
+                "diary",
+                "diary/init",
+                "2026-01-01T10:00:00Z",
+                &vec_2,
+            ),
+            (
+                "d2",
+                "second entry",
+                "diary",
+                "wing_codex",
+                "diary",
+                "diary/mid",
+                "2026-02-01T10:00:00Z",
+                &vec_2,
+            ),
+            (
+                "d3",
+                "third entry",
+                "diary",
+                "wing_codex",
+                "diary",
+                "diary/latest",
+                "2026-03-01T10:00:00Z",
+                &vec_2,
+            ),
+            (
+                "t1",
+                "bridge w1",
+                "code",
+                "w1",
+                "bridge",
+                "bridge.rs",
+                "2026-01-10T00:00:00Z",
+                &vec_2,
+            ),
+            (
+                "t2",
+                "bridge w2",
+                "code",
+                "w2",
+                "bridge",
+                "bridge.rs",
+                "2026-04-10T00:00:00Z",
+                &vec_4,
+            ),
+            (
+                "a1",
+                "auth w1",
+                "code",
+                "w1",
+                "auth",
+                "auth.rs",
+                "2026-02-10T00:00:00Z",
+                &vec_2,
+            ),
+        ] {
+            stmt.execute(rusqlite::params![
+                row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7
+            ])
+            .unwrap();
+        }
+        drop(stmt);
+        drop(conn);
+
+        let status = server.tool_status().await.unwrap();
+        assert_eq!(status["total_drawers"], 6);
+        assert_eq!(status["mismatched_embedding_rows"], 1);
+        assert_eq!(status["vector_cache_enabled"], true);
+        assert!(
+            status["warning"]
+                .as_str()
+                .unwrap()
+                .contains("remine --mismatched")
+        );
+
+        let diary = server.tool_diary_read("codex".to_owned(), 2).await.unwrap();
+        assert_eq!(diary["total"], 3);
+        assert_eq!(diary["showing"], 2);
+        assert_eq!(diary["entries"][0]["content"], "third entry");
+        assert_eq!(diary["entries"][0]["topic"], "latest");
+        assert_eq!(diary["entries"][1]["content"], "second entry");
+
+        let traverse = server.tool_traverse("auth".to_owned(), 2).await.unwrap();
+        let rooms = traverse
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["room"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rooms, vec!["auth", "bridge"]);
+        assert_eq!(traverse[1]["hop"], 1);
+        assert_eq!(traverse[1]["connected_via"], serde_json::json!(["w1"]));
+
+        let tunnels = server
+            .tool_find_tunnels(Some("w1".to_owned()), Some("w2".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(tunnels.as_array().unwrap().len(), 1);
+        assert_eq!(tunnels[0]["room"], "bridge");
+        assert_eq!(tunnels[0]["recent"], "2026-04-10");
+
+        let gstats = server.tool_graph_stats().await.unwrap();
+        assert_eq!(gstats["total_rooms"], 3);
+        assert_eq!(gstats["tunnel_rooms"], 1);
+        assert_eq!(gstats["total_edges"], 1);
     }
 }
